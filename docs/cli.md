@@ -4003,7 +4003,10 @@ their references, references inside structures, and classes without `TID` with o
 two reference fields in the file. Two objects with the same `TID` are an
 error. `--epsg` sets the CRS of the geometries, without reprojecting. The output is replaced only
 when the import succeeds, and a pending write-ahead log or hot journal beside it is refused;
-memory grows with the number of objects. The driver allow-list applies to the input, as in `convert`.
+memory grows with the number of objects. The driver allow-list applies to the input, as in `convert`;
+it does not cover the `--models` paths, which are read as given, so a model path is as trusted as
+any other path the command is given. A model attribute named `TID` is written to the column `TID_1`,
+as `TID` is the identifier of the object.
 As with `convert`, an attribute named `fid`, the key
 column, is an error.
 

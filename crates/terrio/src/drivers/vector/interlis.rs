@@ -750,6 +750,7 @@ fn add_object(
         values.push((layer.field("TID", false), tid.to_string(), false));
     }
     for (name, value) in attributes {
+        let name = attribute_column(&name);
         match value {
             Value::String(v) => values.push((layer.field(&name, false), v, false)),
             v => values.push((layer.field(&name, true), v.to_string(), true)),
@@ -764,6 +765,12 @@ fn add_object(
         index.add(at as u32, fid, object, &layer.index)?;
     }
     layer.push((geometry_parts, values))
+}
+
+/// The column of an attribute. `TID` is the identifier of the object, so an attribute of that name
+/// gets another column instead of overwriting it.
+pub(super) fn attribute_column(name: &str) -> String {
+    if name.eq_ignore_ascii_case("TID") { format!("{name}_1") } else { name.to_string() }
 }
 
 fn incremental() -> Error {

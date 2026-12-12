@@ -862,6 +862,9 @@ END M.
         std::fs::write(file.path(), bytes).unwrap();
         let data = crate::open_vector(file.path().to_str().unwrap(), &Default::default()).unwrap();
         assert_eq!(value(&data, "T.Parcel", "Code", 0), wbvector::FieldValue::Text("x".into()), "the value after it is not shifted away");
+        // The identifier of the object stays in `TID`; the attribute of that name gets its own column.
+        assert_eq!(value(&data, "T.Parcel", "TID", 0), wbvector::FieldValue::Text("abc".into()));
+        assert_eq!(value(&data, "T.Parcel", "TID_1", 0), wbvector::FieldValue::Integer(42));
     }
 
     #[test]

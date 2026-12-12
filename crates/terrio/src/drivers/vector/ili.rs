@@ -44,6 +44,8 @@ pub(crate) struct Model {
     /// Classes and structures outside any topic.
     pub classes: Vec<Class>,
     pub topics: Vec<Topic>,
+    /// What the model says, without comments or layout: two models with the same name are the same when this is.
+    tokens: Vec<Tok>,
 }
 
 #[derive(Debug, Clone)]
@@ -482,6 +484,13 @@ impl Parser {
     }
 
     fn model(&mut self) -> Res<Model> {
+        let first = self.i;
+        let mut model = self.model_body()?;
+        model.tokens = self.t[first..self.i].iter().map(|t| t.0.clone()).collect();
+        Ok(model)
+    }
+
+    fn model_body(&mut self) -> Res<Model> {
         self.eat_kw("CONTRACTED");
         let _ = self.eat_kw("TYPE") || self.eat_kw("REFSYSTEM") || self.eat_kw("SYMBOLOGY");
         self.expect_kw("MODEL")?;
@@ -1305,20 +1314,23 @@ impl Catalog {
     /// The models of `.ili` files given as (name, bytes), which `IMPORTS` are resolved among.
     pub(crate) fn from_files(files: &[(String, Vec<u8>)]) -> Result<Self> {
         let mut catalog = Self::default();
-        let mut sources: Vec<(String, &[u8])> = Vec::new();
+        let mut sources: Vec<&str> = Vec::new();
         for (name, bytes) in files {
             for model in parse(bytes).map_err(|e| Error::InvalidData(format!("{name}: {e}")))? {
                 match catalog.models.iter().position(|m| m.name == model.name) {
-                    // The same model in two files (copies of one file) is kept once.
-                    Some(at) if sources[at].1 == bytes.as_slice() => {}
+                    // The same model twice (copies of one file) is kept once.
+                    Some(at) if catalog.models[at].tokens == model.tokens => {}
+                    Some(at) if sources[at] == name => {
+                        return Err(Error::InvalidData(format!("the model {} is twice in {name}, with different contents", model.name)));
+                    }
                     Some(at) => {
                         return Err(Error::InvalidData(format!(
                             "the model {} is in both {} and {name}, which differ",
-                            model.name, sources[at].0
+                            model.name, sources[at]
                         )));
                     }
                     None => {
-                        sources.push((name.clone(), bytes));
+                        sources.push(name);
                         catalog.models.push(model);
                     }
                 }
@@ -2142,6 +2154,21 @@ mod tests {
         assert!(e.contains("the model M is in both a.ili and b.ili"), "{e}");
         let e = Catalog::from_files(&[("bad.ili".into(), b"INTERLIS 2.3; MODEL".to_vec())]).err().unwrap().to_string();
         assert!(e.contains("bad.ili") && e.contains("line 1"), "{e}");
+    }
+
+    #[test]
+    fn ili_the_same_model_is_judged_by_what_it_says_not_by_its_file() {
+        let m = model(SMALL);
+        let other = model("TOPIC T = CLASS C = N : 1 .. 9; END C; END T;");
+        // A model with a comment and other layout is the same model; one more model in its file does not matter.
+        let spaced = m.replace('\n', "\n\n  ").replace("MODEL M", "!! a comment\nMODEL M");
+        let with_other = format!("{m}MODEL N (en) AT \"u\" VERSION \"1\" =\nEND N.\n");
+        let c = Catalog::from_files(&[("a.ili".into(), with_other.into_bytes()), ("b.ili".into(), spaced.into_bytes())]).unwrap();
+        assert_eq!(c.models.len(), 2);
+        // Two different models of one name in one file are an error, not the first one winning.
+        let twice = format!("{m}{}", other.replace("INTERLIS 2.3;", ""));
+        let e = Catalog::from_files(&[("t.ili".into(), twice.into_bytes())]).err().unwrap().to_string();
+        assert!(e.contains("the model M is twice in t.ili"), "{e}");
     }
 
     /// The models of the cadastral exchange: `LADMCOL_MODELS=<directory with the .ili files>`.

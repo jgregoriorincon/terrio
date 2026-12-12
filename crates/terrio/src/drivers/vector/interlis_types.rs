@@ -93,9 +93,9 @@ impl Typing {
                 Kind::Geometry => Kind::Json,
                 kind => kind,
             };
-            // `TID` is the identifier of the object: an attribute of that name is the file's field of that name (as without models).
-            if !columns.iter().any(|c| c.name.eq_ignore_ascii_case(&r.attribute.name)) {
-                columns.push(Column::new(&r.attribute.name, kind, r.attribute.mandatory));
+            let name = super::interlis::attribute_column(&r.attribute.name);
+            if !columns.iter().any(|c| c.name.eq_ignore_ascii_case(&name)) {
+                columns.push(Column::new(name, kind, r.attribute.mandatory));
             }
         }
         for name in catalog.embedded_roles(class)? {
