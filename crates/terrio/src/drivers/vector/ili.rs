@@ -18,6 +18,7 @@
 
 use super::xml;
 use crate::{Error, Result};
+use std::collections::HashMap;
 
 /// The deepest nesting of enumerations read, and of definitions followed through domains,
 /// structures and base classes. Real models nest 3 levels.
@@ -1123,6 +1124,10 @@ impl Parser {
                 "OID" => {
                     self.i += 1;
                     if !self.eat_kw("ANY") {
+                        // An identifier type is a domain or a plain type, not another `OID`: no recursion to bound.
+                        if self.is_kw("OID") {
+                            return self.fail("an OID type does not hold another OID type");
+                        }
                         self.ty(false)?;
                     }
                     Ok(Type::Text)
@@ -1455,12 +1460,20 @@ impl Catalog {
                     .filter(|p| p.is_file() && p.extension().is_some_and(|e| e.eq_ignore_ascii_case("ili")))
                     .collect();
                 found.sort();
+                if found.is_empty() {
+                    return Err(Error::InvalidData(format!("{}: no .ili files in the directory", path.display())));
+                }
                 files.extend(found);
             } else {
                 files.push(path.to_path_buf());
             }
         }
-        let named = files.iter().map(|f| Ok((f.display().to_string(), std::fs::read(f)?))).collect::<std::io::Result<Vec<_>>>()?;
+        let named = files
+            .iter()
+            .map(|f| {
+                std::fs::read(f).map(|b| (f.display().to_string(), b)).map_err(|e| Error::InvalidData(format!("{}: {e}", f.display())))
+            })
+            .collect::<Result<Vec<_>>>()?;
         Self::from_files(&named)
     }
 
@@ -1628,8 +1641,14 @@ impl Catalog {
                 _ => None,
             };
             let Some(base) = base else { return Ok(chain) };
-            if chain.iter().any(|c| c.same(&base)) || chain.len() > MAX_NESTING {
+            if chain.iter().any(|c| c.same(&base)) {
                 return Err(Error::InvalidData(format!("INTERLIS model: the class {} extends itself", class.class.name)));
+            }
+            if chain.len() > MAX_NESTING {
+                return Err(Error::InvalidData(format!(
+                    "INTERLIS model: the class {} has more than {MAX_NESTING} base classes",
+                    class.class.name
+                )));
             }
             chain.push(base);
         }
@@ -1732,13 +1751,16 @@ impl Catalog {
     /// How the values of an attribute of type `ty`, named in `scope`, are stored. A name that no
     /// model given defines is [`Unresolved`].
     pub(crate) fn kind(&self, scope: Scope<'_>, ty: &Type) -> std::result::Result<Kind, Unresolved> {
-        if self.is_geometry(scope, ty, 0)? {
+        if self.is_geometry(scope, ty, 0, &mut HashMap::new())? {
             return Ok(Kind::Geometry);
         }
         self.kind_at(scope, ty, 0)
     }
 
     fn kind_at(&self, scope: Scope<'_>, ty: &Type, depth: usize) -> std::result::Result<Kind, Unresolved> {
+        if depth > MAX_NESTING {
+            return Err(Unresolved { name: format!("a domain (nested deeper than {MAX_NESTING})"), missing: Vec::new() });
+        }
         Ok(match ty {
             Type::Boolean => Kind::Boolean,
             Type::Numeric { integer: true } => Kind::Integer,
@@ -1762,7 +1784,13 @@ impl Catalog {
         if let Some(kind) = builtin(name, scope.model) {
             return Ok(Named::Builtin(kind));
         }
-        match self.lookup(scope, name)? {
+        let defined = match self.lookup(scope, name) {
+            Ok(defined) => defined,
+            // The predefined model has more types than the data holds (`GregorianYear`, `AXIS`...): text, or JSON if the file says so.
+            Err(_) if name.starts_with("INTERLIS.") => return Ok(Named::Builtin(Kind::Text)),
+            Err(e) => return Err(e),
+        };
+        match defined {
             Defined::Structure(_) => Ok(Named::Structure),
             Defined::Domain(mut at, mut domain) => {
                 // A domain without a type of its own (`= MANDATORY;`) has that of its base.
@@ -1784,23 +1812,39 @@ impl Catalog {
 
     /// Whether a type holds geometry: a geometry type, a domain of one, or a structure whose
     /// attributes all are (and a list of them), as the models of the cadastre wrap them.
-    fn is_geometry(&self, scope: Scope<'_>, ty: &Type, depth: usize) -> std::result::Result<bool, Unresolved> {
+    fn is_geometry(
+        &self,
+        scope: Scope<'_>,
+        ty: &Type,
+        depth: usize,
+        memo: &mut HashMap<*const Class, bool>,
+    ) -> std::result::Result<bool, Unresolved> {
         if depth > MAX_NESTING {
             return Ok(false);
         }
         match ty {
             Type::Geometry => Ok(true),
-            Type::Collection(of) => self.is_geometry(scope, of, depth + 1),
+            Type::Collection(of) => self.is_geometry(scope, of, depth + 1, memo),
             Type::Named(name) => {
                 if builtin(name, scope.model).is_some() {
                     return Ok(false);
                 }
-                match self.lookup(scope, name)? {
+                let defined = match self.lookup(scope, name) {
+                    Ok(defined) => defined,
+                    Err(_) if name.starts_with("INTERLIS.") => return Ok(false),
+                    Err(e) => return Err(e),
+                };
+                match defined {
                     Defined::Domain(..) => match self.named(scope, name, depth)? {
-                        Named::Domain(at, Some(ty)) => self.is_geometry(at, ty, depth + 1),
+                        Named::Domain(at, Some(ty)) => self.is_geometry(at, ty, depth + 1, memo),
                         _ => Ok(false),
                     },
                     Defined::Structure(class) => {
+                        // Structures that hold structures that hold... are visited once, not once per path.
+                        let key: *const Class = class.class;
+                        if let Some(&known) = memo.get(&key) {
+                            return Ok(known);
+                        }
                         let attributes = match self.attributes(class) {
                             Ok(a) => a,
                             Err(_) => return Ok(false),
@@ -1810,10 +1854,12 @@ impl Catalog {
                         }
                         for r in attributes {
                             let at = Scope { model: r.model, topic: r.topic };
-                            if !self.is_geometry(at, &r.attribute.ty, depth + 1)? {
+                            if !self.is_geometry(at, &r.attribute.ty, depth + 1, memo)? {
+                                memo.insert(key, false);
                                 return Ok(false);
                             }
                         }
+                        memo.insert(key, true);
                         Ok(true)
                     }
                 }
@@ -2394,5 +2440,67 @@ mod tests {
                 .class("Modelo_Aplicacion_Transferencia_Gestion_Catastral_LADMCOL_V2_0.Transferencia_Gestion_Catastral.TGC_Predio")
                 .is_some()
         );
+    }
+
+    // --- what the adversarial review found ------------------------------------------------------
+
+    #[test]
+    fn ili_domains_that_refer_to_themselves_are_an_error_and_not_a_crash() {
+        for domains in ["DOMAIN A = A;", "DOMAIN A = B; DOMAIN B = A;"] {
+            let c = catalog(&format!("{domains} TOPIC T = CLASS C = a : A; END C; END T;"));
+            let e = c.kind(scope(&c), &Type::Named("A".into())).unwrap_err();
+            assert!(e.name.contains("nested deeper than 32"), "{domains}: {}", e.name);
+        }
+    }
+
+    #[test]
+    fn ili_an_oid_type_does_not_recurse() {
+        let deep = "OID ".repeat(10_000);
+        assert!(error(&model(&format!("TOPIC T = CLASS C = a : {deep}TEXT; END C; END T;"))).contains("does not hold another OID"));
+        assert!(parse(model("TOPIC T = CLASS C = a : OID TEXT; b : OID ANY; END C; END T;").as_bytes()).is_ok());
+    }
+
+    #[test]
+    fn ili_structures_that_hold_structures_are_visited_once() {
+        // 2^28 paths if each is walked; one visit per structure with the memo.
+        let mut body = String::new();
+        for k in 0..28 {
+            body.push_str(&format!("STRUCTURE S{k} = a : S{}; b : S{}; END S{k};\n", k + 1, k + 1));
+        }
+        body.push_str("STRUCTURE S28 = a : COORD 0.0 .. 1.0, 0.0 .. 1.0; END S28; TOPIC T = CLASS C = g : S0; END C; END T;");
+        let c = catalog(&body);
+        let started = std::time::Instant::now();
+        assert_eq!(kind_of(&c, "T", "C", "g"), Kind::Geometry);
+        assert!(started.elapsed().as_millis() < 500, "{:?}", started.elapsed());
+    }
+
+    #[test]
+    fn ili_the_predefined_types_the_data_does_not_use_are_text_and_not_an_error() {
+        let c = catalog("TOPIC T = CLASS C = a : INTERLIS.GregorianYear; b : INTERLIS.AXIS; c : INTERLIS.XMLDate; END C; END T;");
+        assert_eq!(kind_of(&c, "T", "C", "a"), Kind::Text);
+        assert_eq!(kind_of(&c, "T", "C", "b"), Kind::Text);
+        assert_eq!(kind_of(&c, "T", "C", "c"), Kind::Date);
+    }
+
+    #[test]
+    fn ili_a_long_chain_of_base_classes_is_said_to_be_long_and_not_to_extend_itself() {
+        let mut body = String::from("TOPIC T = CLASS C0 = END C0;");
+        for k in 1..40 {
+            body.push_str(&format!(" CLASS C{k} EXTENDS C{} = END C{k};", k - 1));
+        }
+        body.push_str(" END T;");
+        let c = catalog(&body);
+        let e = c.chain(c.class("M.T.C39").unwrap()).err().unwrap().to_string();
+        assert!(e.contains("more than 32 base classes"), "{e}");
+        assert!(c.chain(c.class("M.T.C20").unwrap()).is_ok());
+    }
+
+    #[test]
+    fn ili_a_directory_without_models_or_a_path_that_is_not_there_is_an_error_that_names_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let e = Catalog::load(&[dir.path().display().to_string()]).err().unwrap().to_string();
+        assert!(e.contains("no .ili files"), "{e}");
+        let missing = dir.path().join("nothing.ili").display().to_string();
+        assert!(Catalog::load(std::slice::from_ref(&missing)).err().unwrap().to_string().contains(&missing));
     }
 }

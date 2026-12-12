@@ -107,10 +107,13 @@ impl Typing {
                 Kind::Geometry => Kind::Json,
                 kind => kind,
             };
-            columns.push(Column::new(&r.attribute.name, kind, r.attribute.mandatory));
+            // `TID` is the identifier of the object: an attribute of that name is the file's field of that name (as without models).
+            if !columns.iter().any(|c| c.name.eq_ignore_ascii_case(&r.attribute.name)) {
+                columns.push(Column::new(&r.attribute.name, kind, r.attribute.mandatory));
+            }
         }
         for name in catalog.embedded_roles(class)? {
-            if !columns.iter().any(|c| c.name == name) {
+            if !columns.iter().any(|c| c.name.eq_ignore_ascii_case(&name)) {
                 columns.push(Column::new(name, Kind::Text, false));
             }
         }
@@ -203,7 +206,8 @@ impl Typing {
     pub(crate) fn finish(&self, report: &mut InterlisImport) {
         for column in &self.columns {
             report.missing_mandatory += column.missing;
-            if let Some(example) = &column.misfit {
+            // A column that the file fills with structures is JSON, not text: nothing to list.
+            if let (Some(example), Kind::Text) = (&column.misfit, column.kind()) {
                 report.text_columns.push(TextColumn {
                     table: self.table.clone(),
                     column: column.name.clone(),
@@ -274,8 +278,8 @@ fn fits(kind: Kind, json: bool, s: &str) -> bool {
 /// The value of a text that [`fits`] `kind`.
 fn value(kind: Kind, s: String) -> FieldValue {
     match kind {
-        Kind::Integer => integer(&s).map_or(FieldValue::Text(s.clone()), FieldValue::Integer),
-        Kind::Float => real(&s).map_or(FieldValue::Text(s.clone()), FieldValue::Float),
+        Kind::Integer => integer(&s).map_or_else(|| FieldValue::Text(s), FieldValue::Integer),
+        Kind::Float => real(&s).map_or_else(|| FieldValue::Text(s), FieldValue::Float),
         Kind::Boolean => FieldValue::Boolean(s == "true"),
         Kind::Date => FieldValue::Date(s),
         Kind::DateTime => FieldValue::DateTime(s),

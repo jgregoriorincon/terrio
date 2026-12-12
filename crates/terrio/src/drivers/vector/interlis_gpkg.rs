@@ -195,7 +195,8 @@ fn empty_tables(
     taken: &[Layer],
     report: &mut InterlisImport,
 ) -> Result<Vec<(Layer, Typing)>> {
-    let mut names: BTreeSet<String> = taken.iter().map(|l| l.name.clone()).collect();
+    // SQLite names are not case sensitive.
+    let mut names: BTreeSet<String> = taken.iter().map(|l| l.name.to_lowercase()).collect();
     let mut out = Vec::new();
     // The models of the header, and those the objects name (a header may be left out).
     let used = classes.iter().filter_map(|c| c.qualified.as_deref()?.split('.').next());
@@ -204,7 +205,7 @@ fn empty_tables(
         for topic in model.topics.iter().filter(|t| !t.is_abstract) {
             for class in catalog.concrete_classes(model, topic) {
                 let table = format!("{}.{}", topic.name, class.class.name);
-                if names.insert(table.clone()) {
+                if names.insert(table.to_lowercase()) {
                     let typing = Typing::of_empty_class(catalog, class, &table, report)?;
                     typing.finish(report);
                     out.push((typing.schema(&table), typing));
@@ -819,7 +820,7 @@ END M.
         let (data, report) = typed(&transfer(body));
         assert!(column(&data, "T.Person").contains(&("parcel".to_string(), wbvector::FieldType::Json)));
         assert_eq!(value(&data, "T.Person", "parcel", 1), wbvector::FieldValue::Text(r#""p1""#.into()));
-        assert!(report.text_columns.iter().any(|c| c.column == "parcel" && c.expected == "text"));
+        assert!(report.text_columns.is_empty(), "a JSON column is not listed as text");
     }
 
     /// Without models the tables are those of a conversion, in memory and from a file.
@@ -849,5 +850,30 @@ END M.
         assert_eq!(from_directory, with);
         assert!(import_interlis_gpkg(&path("a.xtf"), &path("none.gpkg"), None, &[path("nothing.ili")]).is_err());
         assert!(!dir.path().join("none.gpkg").exists());
+    }
+
+    #[test]
+    fn xtf_import_with_models_keeps_the_value_of_an_attribute_named_like_the_identifier() {
+        let model = MODEL.replace("CLASS Parcel = Code : TEXT;", "CLASS Parcel = TID : 0 .. 99; Code : TEXT*3;");
+        let files = vec![("m.ili".to_string(), model.into_bytes())];
+        let xtf = r#"<M.T BID="b"><M.T.Parcel TID="abc"><TID>42</TID><Code>x</Code></M.T.Parcel></M.T>"#;
+        let (bytes, _) = import_interlis_gpkg_bytes(transfer(xtf).as_bytes(), None, &files).unwrap();
+        let file = tempfile::Builder::new().suffix(".gpkg").tempfile().unwrap();
+        std::fs::write(file.path(), bytes).unwrap();
+        let data = crate::open_vector(file.path().to_str().unwrap(), &Default::default()).unwrap();
+        assert_eq!(value(&data, "T.Parcel", "Code", 0), wbvector::FieldValue::Text("x".into()), "the value after it is not shifted away");
+    }
+
+    #[test]
+    fn xtf_import_with_models_does_not_clash_tables_that_differ_by_case_and_lists_only_text_columns() {
+        let model = MODEL.replace("CLASS Parcel", "CLASS parcel").replace("END Parcel", "END parcel");
+        let files = vec![("m.ili".to_string(), model.into_bytes())];
+        let (bytes, report) = import_interlis_gpkg_bytes(transfer(PEOPLE).as_bytes(), None, &files).unwrap();
+        assert!(!bytes.is_empty());
+        assert!(report.text_columns.is_empty(), "{:?}", report.text_columns);
+        // A reference the file writes as a structure (REF and BID) is a JSON column, not a text one.
+        let (_, report) =
+            typed(&transfer(r#"<M.T BID="b"><M.T.Parcel TID="p1"/><M.T.Person TID="a"><parcel REF="p1" BID="b"/></M.T.Person></M.T>"#));
+        assert!(report.text_columns.is_empty(), "{:?}", report.text_columns);
     }
 }
