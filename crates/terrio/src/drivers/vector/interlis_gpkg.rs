@@ -204,7 +204,9 @@ fn empty_tables(
         let Some(model) = catalog.model(name) else { continue };
         for topic in model.topics.iter().filter(|t| !t.is_abstract) {
             for class in catalog.concrete_classes(model, topic) {
-                let table = format!("{}.{}", topic.name, class.class.name);
+                // The table is named after the topic that defines the class, as the objects' tables are.
+                let owner = class.topic.map_or(topic.name.as_str(), |t| t.name.as_str());
+                let table = format!("{owner}.{}", class.class.name);
                 if names.insert(table.to_lowercase()) {
                     let typing = Typing::of_empty_class(catalog, class, &table, report)?;
                     typing.finish(report);
@@ -865,6 +867,25 @@ END M.
         // The identifier of the object stays in `TID`; the attribute of that name gets its own column.
         assert_eq!(value(&data, "T.Parcel", "TID", 0), wbvector::FieldValue::Text("abc".into()));
         assert_eq!(value(&data, "T.Parcel", "TID_1", 0), wbvector::FieldValue::Integer(42));
+    }
+
+    #[test]
+    fn xtf_import_with_models_names_an_inherited_class_after_the_topic_that_defines_it() {
+        let model = r#"INTERLIS 2.3;
+MODEL M (en) AT "u" VERSION "1" =
+  TOPIC U = CLASS C = X : TEXT; END C; END U;
+  TOPIC V EXTENDS U = END V;
+END M.
+"#;
+        let files = vec![("m.ili".to_string(), model.as_bytes().to_vec())];
+        let xtf = r#"<M.U BID="b"><M.U.C TID="1"><X>a</X></M.U.C></M.U>"#;
+        let (bytes, report) = import_interlis_gpkg_bytes(transfer(xtf).as_bytes(), None, &files).unwrap();
+        let file = tempfile::Builder::new().suffix(".gpkg").tempfile().unwrap();
+        std::fs::write(file.path(), bytes).unwrap();
+        let data = crate::open_vector(file.path().to_str().unwrap(), &Default::default()).unwrap();
+        let names: Vec<_> = data.layers.iter().map(|l| l.name.as_str()).collect();
+        assert!(names.contains(&"U.C") && !names.contains(&"V.C"), "{names:?}");
+        assert_eq!(report.empty_tables, 0);
     }
 
     #[test]
