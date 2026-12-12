@@ -303,7 +303,9 @@ impl Index {
         if let Some(tid) = object.attr("TID") {
             // `BID` on an object is its original basket, when it is not in it.
             let basket = object.attr("BID").map_or(self.basket, |b| self.basket_id(b));
-            // Unique along the whole transfer, baskets included (reference manual 3.3.7).
+            // Manual 3.3.7: "in connection with the transfer-type 'FULL' all TIDs incl. all BIDs must
+            // be unequivocal along the entire transfer", so one key serves the whole transfer; `UPDATE`
+            // baskets are refused, and `INITIAL` ones need OIDs, unique too.
             if self.objects.insert(tid.into(), Target { layer, fid, basket }).is_some() {
                 return Err(invalid(format!("the TID {tid} identifies two objects")));
             }

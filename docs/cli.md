@@ -4002,7 +4002,8 @@ their references, references inside structures, and classes without `TID` with o
 two reference fields in the file. Two objects with the same `TID` are an
 error. `--epsg` sets the CRS of the geometries, without reprojecting. The output is replaced only
 when the import succeeds, and a pending write-ahead log or hot journal beside it is refused;
-memory grows with the number of objects. As with `convert`, an attribute named `fid`, the key
+memory grows with the number of objects. The driver allow-list applies to the input, as in `convert`.
+As with `convert`, an attribute named `fid`, the key
 column, is an error.
 
 GDAL names a relationship after its two tables, so of several relations between the same two

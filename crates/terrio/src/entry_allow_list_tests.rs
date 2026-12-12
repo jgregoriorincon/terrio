@@ -718,6 +718,8 @@ fn interlis_files_are_imported_only_with_interlis_allowed() {
     for import in [&file as Opener, &bytes] {
         assert!(under(Some("GeoJSON"), import).unwrap_err().contains("not allowed"));
         assert_eq!(under(Some("INTERLIS,GPKG"), import), Ok(()));
+        // As in `convert`, the list limits what is opened, not the format written.
+        assert_eq!(under(Some("INTERLIS"), import), Ok(()));
     }
 }
 
