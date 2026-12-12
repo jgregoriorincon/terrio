@@ -1162,7 +1162,8 @@ to the schema's whitespace facet, as before; GDAL removes leading whitespace.
 
 The `INTERLIS` reader takes INTERLIS 2.3 transfer files (XTF) in UTF-8, by
 `.xtf` or by a `TRANSFER` root in the 2.3 namespace, without their `.ili` model.
-Each class or association is a layer named `Topic.Class`, with `TID` first.
+Each class or association is a layer named `Topic.Class`, with `TID` first (an attribute named
+`TID` is the column `TID_1`, and an object that also has `TID_1` is an error).
 Simple values are text; a reference is the identifier, or an object when it has a
 `BID`, an `ORDER_POS` or association attributes; structures, `BAG` and `LIST`
 are always a JSON array of `{"Model.Struct": {...}}`. The first geometry

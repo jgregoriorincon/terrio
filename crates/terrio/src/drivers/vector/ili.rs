@@ -1603,7 +1603,7 @@ impl Catalog {
             Type::Geometry => Kind::Geometry,
             Type::Collection(_) | Type::AnyStructure => Kind::Json,
             Type::Text | Type::Enumeration => Kind::Text,
-            Type::Named(name) => match self.named(scope, name, depth)? {
+            Type::Named(name) => match self.named(scope, name)? {
                 Named::Domain(scope, ty) => match ty {
                     Some(ty) => self.kind_at(scope, ty, depth + 1)?,
                     None => Kind::Text,
@@ -1615,7 +1615,7 @@ impl Catalog {
     }
 
     /// What a name in a type is, with a domain taken to the type it ends in.
-    fn named<'a>(&'a self, scope: Scope<'a>, name: &str, depth: usize) -> std::result::Result<Named<'a>, Unresolved> {
+    fn named<'a>(&'a self, scope: Scope<'a>, name: &str) -> std::result::Result<Named<'a>, Unresolved> {
         if let Some(kind) = builtin(name, scope.model) {
             return Ok(Named::Builtin(kind));
         }
@@ -1639,7 +1639,6 @@ impl Catalog {
                         Defined::Structure(_) => return Ok(Named::Structure),
                     }
                 }
-                let _ = depth;
                 Err(Unresolved { name: format!("{name} (it extends itself)"), missing: Vec::new(), limit: true })
             }
         }
@@ -1670,7 +1669,7 @@ impl Catalog {
                     Err(e) => return Err(e),
                 };
                 match defined {
-                    Defined::Domain(..) => match self.named(scope, name, depth)? {
+                    Defined::Domain(..) => match self.named(scope, name)? {
                         Named::Domain(at, Some(ty)) => self.is_geometry(at, ty, depth + 1, memo),
                         _ => Ok(false),
                     },
