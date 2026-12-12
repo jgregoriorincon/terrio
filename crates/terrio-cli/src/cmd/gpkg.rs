@@ -100,7 +100,17 @@ pub struct InterlisImportArgs {
     #[arg(long)]
     json: bool,
 }
+/// Refuses `--models` in a restricted MCP tool call: a model path is read as given, outside the
+/// driver allow-list, and its parse errors would show part of the file.
+fn check_mcp_models(models: &[String], restricted: bool) -> terrio::Result<()> {
+    if restricted && !models.is_empty() {
+        return Err(terrio::Error::InvalidArgument("--models is not accepted in MCP tool calls".into()));
+    }
+    Ok(())
+}
+
 pub fn interlis_import(args: InterlisImportArgs) -> terrio::Result<()> {
+    check_mcp_models(&args.models, super::is_mcp_restricted())?;
     let report = super::quiet(|| terrio::import_interlis_gpkg(&args.input, &args.output, args.epsg, &args.models))?;
     if args.json {
         println!("{}", serde_json::to_string_pretty(&report).map_err(|e| terrio::Error::InvalidData(e.to_string()))?);
@@ -145,4 +155,17 @@ pub fn interlis_import(args: InterlisImportArgs) -> terrio::Result<()> {
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod mcp_models_tests {
+    use super::check_mcp_models;
+
+    #[test]
+    fn models_are_refused_only_in_a_restricted_mcp_call() {
+        let models = vec!["m.ili".to_string()];
+        assert!(check_mcp_models(&models, true).is_err());
+        assert!(check_mcp_models(&models, false).is_ok());
+        assert!(check_mcp_models(&[], true).is_ok());
+    }
 }

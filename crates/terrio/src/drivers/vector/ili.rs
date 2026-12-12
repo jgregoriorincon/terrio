@@ -1200,6 +1200,26 @@ impl Parser {
 }
 
 /// Reads the models of the text of an `.ili` file, which holds one or several.
+/// The largest model file read: the models of the cadastral exchange are under 1 MiB.
+pub(crate) const MAX_MODEL_BYTES: u64 = 16 << 20;
+
+/// A model file whole, refused when it is not a regular file or is over `MAX_MODEL_BYTES`.
+#[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+fn read_model(path: &std::path::Path) -> Result<Vec<u8>> {
+    use std::io::Read;
+    let fail = |why: String| Error::InvalidData(format!("{}: {why}", path.display()));
+    let file = std::fs::File::open(path).map_err(|e| fail(e.to_string()))?;
+    if !file.metadata().map_err(|e| fail(e.to_string()))?.is_file() {
+        return Err(fail("not a regular file".into()));
+    }
+    let mut bytes = Vec::new();
+    file.take(MAX_MODEL_BYTES + 1).read_to_end(&mut bytes).map_err(|e| fail(e.to_string()))?;
+    if bytes.len() as u64 > MAX_MODEL_BYTES {
+        return Err(fail(format!("larger than {} MiB", MAX_MODEL_BYTES >> 20)));
+    }
+    Ok(bytes)
+}
+
 pub(crate) fn parse(bytes: &[u8]) -> Result<Vec<Model>> {
     let text = xml::decode(bytes);
     let fail = |e: String| Error::InvalidData(format!("INTERLIS model: {e}"));
@@ -1300,17 +1320,15 @@ impl Catalog {
                 files.push(path.to_path_buf());
             }
         }
-        let named = files
-            .iter()
-            .map(|f| {
-                std::fs::read(f).map(|b| (f.display().to_string(), b)).map_err(|e| Error::InvalidData(format!("{}: {e}", f.display())))
-            })
-            .collect::<Result<Vec<_>>>()?;
+        let named = files.iter().map(|f| read_model(f).map(|b| (f.display().to_string(), b))).collect::<Result<Vec<_>>>()?;
         Self::from_files(&named)
     }
 
     /// The models of `.ili` files given as (name, bytes), which `IMPORTS` are resolved among.
     pub(crate) fn from_files(files: &[(String, Vec<u8>)]) -> Result<Self> {
+        if let Some((name, _)) = files.iter().find(|(_, b)| b.len() as u64 > MAX_MODEL_BYTES) {
+            return Err(Error::InvalidData(format!("{name}: larger than {} MiB", MAX_MODEL_BYTES >> 20)));
+        }
         let mut catalog = Self::default();
         let mut sources: Vec<&str> = Vec::new();
         for (name, bytes) in files {
@@ -1749,6 +1767,23 @@ mod tests {
 
     fn error(text: &str) -> String {
         parse(text.as_bytes()).unwrap_err().to_string()
+    }
+
+    #[test]
+    fn ili_a_model_file_must_be_a_regular_file_of_at_most_16_mib() {
+        let big = vec![b' '; (MAX_MODEL_BYTES + 1) as usize];
+        let e = Catalog::from_files(&[("big.ili".into(), big)]).err().unwrap().to_string();
+        assert!(e.contains("big.ili") && e.contains("16 MiB"), "{e}");
+        #[cfg(unix)]
+        {
+            let e = Catalog::load(&["/dev/zero".to_string()]).err().unwrap().to_string();
+            assert!(e.contains("/dev/zero") && e.contains("not a regular file"), "{e}");
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("big.ili");
+        std::fs::write(&path, vec![b' '; (MAX_MODEL_BYTES + 1) as usize]).unwrap();
+        let e = Catalog::load(&[path.display().to_string()]).err().unwrap().to_string();
+        assert!(e.contains("larger than 16 MiB"), "{e}");
     }
 
     #[test]

@@ -171,13 +171,25 @@ struct Collected {
     qualified: String,
     mixed: bool,
     index: HashMap<String, usize>,
+    /// The attribute that holds each column (lowercase) and whether it was renamed, to refuse two attributes in one column.
+    claims: HashMap<String, (String, bool)>,
     rows: Rows,
 }
 
 impl Collected {
     fn new(name: String, qualified: String, spool: bool) -> Result<Self> {
         let rows = if spool { Rows::Spool { out: BufWriter::new(super::spill()?), count: 0 } } else { Rows::Memory(Vec::new()) };
-        Ok(Self { name, fields: Vec::new(), geometry: None, qualified, mixed: false, index: HashMap::new(), rows })
+        Ok(Self { name, fields: Vec::new(), geometry: None, qualified, mixed: false, index: HashMap::new(), claims: HashMap::new(), rows })
+    }
+
+    /// Records that `attribute` is written to `column`; an error when another attribute is, and one of them was renamed.
+    fn claim(&mut self, column: &str, attribute: &str) -> Result<()> {
+        let renamed = column != attribute;
+        let (other, was_renamed) = self.claims.entry(column.to_lowercase()).or_insert_with(|| (attribute.to_string(), renamed)).clone();
+        if other != attribute && (renamed || was_renamed) {
+            return Err(invalid(format!("the attributes {other} and {attribute} are both written to the column {column}")));
+        }
+        Ok(())
     }
 
     fn field(&mut self, name: &str, json: bool) -> usize {
@@ -749,14 +761,9 @@ fn add_object(
     if let Some(tid) = object.attr("TID") {
         values.push((layer.field("TID", false), tid.to_string(), false));
     }
-    for name in attributes.keys() {
-        let column = attribute_column(name);
-        if column != *name && attributes.keys().any(|k| k.eq_ignore_ascii_case(&column)) {
-            return Err(invalid(format!("the attribute {name} is written to the column {column}, which another attribute has")));
-        }
-    }
-    for (name, value) in attributes {
-        let name = attribute_column(&name);
+    for (attribute, value) in attributes {
+        let name = attribute_column(&attribute);
+        layer.claim(&name, &attribute)?;
         match value {
             Value::String(v) => values.push((layer.field(&name, false), v, false)),
             v => values.push((layer.field(&name, true), v.to_string(), true)),
@@ -1428,6 +1435,12 @@ mod tests {
         assert_eq!(names, ["TID", "TID_1"]);
         let e = parse(wrap(r#"<M.T.A TID="abc"><TID>1</TID><TID_1>2</TID_1></M.T.A>"#).as_bytes()).err().unwrap().to_string();
         assert!(e.contains("TID_1"), "{e}");
+        // The same when the two attributes are in different objects of the layer, in either order.
+        for (first, second) in [("TID", "TID_1"), ("TID_1", "TID")] {
+            let xtf = wrap(&format!(r#"<M.T.A TID="a"><{first}>1</{first}></M.T.A><M.T.A TID="b"><{second}>2</{second}></M.T.A>"#));
+            let e = parse(xtf.as_bytes()).err().unwrap().to_string();
+            assert!(e.contains("TID_1"), "{e}");
+        }
     }
 
     #[test]
