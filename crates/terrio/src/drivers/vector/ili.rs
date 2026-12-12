@@ -93,7 +93,6 @@ pub(crate) struct Attribute {
 pub(crate) struct Association {
     /// The name given, or the names of the roles one after another (manual 2.7.1).
     pub name: String,
-    pub extends: Option<String>,
     /// `(OID)` or `OID AS`: the association has identifiers of its own, so it is not embedded.
     pub has_oid: bool,
     pub roles: Vec<Role>,
@@ -109,13 +108,6 @@ pub(crate) struct Role {
     pub max: Option<u32>,
 }
 
-/// An enumeration element with its sub-enumeration.
-#[derive(Debug, Clone, PartialEq, Default)]
-pub(crate) struct EnumNode {
-    pub name: String,
-    pub children: Vec<EnumNode>,
-}
-
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) enum Type {
     /// `TEXT`, `MTEXT`, `NAME`, `URI`, formatted values, object identifiers, black boxes, class
@@ -126,7 +118,8 @@ pub(crate) enum Type {
     Numeric {
         integer: bool,
     },
-    Enumeration(Vec<EnumNode>),
+    /// An enumeration: its values are text in the file, so only its syntax is read.
+    Enumeration,
     /// `COORD`, `POLYLINE`, `SURFACE` and `AREA`.
     Geometry,
     /// A domain, structure or class, by the name written.
@@ -135,8 +128,6 @@ pub(crate) enum Type {
     Collection(Box<Type>),
     /// `ANYSTRUCTURE`.
     AnyStructure,
-    /// `REFERENCE TO`.
-    Reference,
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -156,162 +147,23 @@ fn is_blank(c: char) -> bool {
 }
 
 /// The reserved words (manual 2.2.7).
-const RESERVED: &[&str] = &[
-    "ABSTRACT",
-    "ACCORDING",
-    "AGGREGATES",
-    "AGGREGATION",
-    "ALL",
-    "AND",
-    "ANY",
-    "ANYCLASS",
-    "ANYSTRUCTURE",
-    "ARCS",
-    "AREA",
-    "AS",
-    "ASSOCIATION",
-    "AT",
-    "ATTRIBUTE",
-    "ATTRIBUTES",
-    "BAG",
-    "BASE",
-    "BASED",
-    "BASKET",
-    "BINARY",
-    "BLACKBOX",
-    "BLANK",
-    "BOOLEAN",
-    "BY",
-    "CARDINALITY",
-    "CIRCULAR",
-    "CLASS",
-    "CLOCKWISE",
-    "CODE",
-    "CONSTRAINT",
-    "CONSTRAINTS",
-    "CONTINUE",
-    "CONTINUOUS",
-    "CONTOUR",
-    "CONTRACTED",
-    "COORD",
-    "COORD2",
-    "COORD3",
-    "COUNTERCLOCKWISE",
-    "DATE",
-    "DEFAULT",
-    "DEFINED",
-    "DEGREES",
-    "DEPENDS",
-    "DERIVATIVES",
-    "DERIVED",
-    "DIM1",
-    "DIM2",
-    "DIRECTED",
-    "DOMAIN",
-    "END",
-    "ENUMTREEVAL",
-    "ENUMVAL",
-    "EQUAL",
-    "EXISTENCE",
-    "EXTENDED",
-    "EXTENDS",
-    "EXTERNAL",
-    "FINAL",
-    "FIRST",
-    "FIX",
-    "FONT",
-    "FORM",
-    "FORMAT",
-    "FREE",
-    "FROM",
-    "FUNCTION",
-    "GRADS",
-    "GRAPHIC",
-    "HALIGNMENT",
-    "HIDING",
-    "I16",
-    "I32",
-    "IDENT",
-    "IMPORTS",
-    "IN",
-    "INHERITANCE",
-    "INSPECTION",
-    "INTERLIS",
-    "JOIN",
-    "LAST",
-    "LINE",
-    "LINEATTR",
-    "LINESIZE",
-    "LIST",
-    "LNBASE",
-    "LOCAL",
-    "MANDATORY",
-    "METAOBJECT",
-    "MODEL",
-    "MTEXT",
-    "NAME",
-    "NO",
-    "NOT",
-    "NULL",
-    "NUMERIC",
-    "OBJECT",
-    "OBJECTS",
-    "OF",
-    "OID",
-    "ON",
-    "OPTIONAL",
-    "OR",
-    "ORDERED",
-    "OTHERS",
-    "OVERLAPS",
-    "PARAMETER",
-    "PARENT",
-    "PERIPHERY",
-    "PI",
-    "POLYLINE",
-    "PROJECTION",
-    "RADIANS",
-    "REFERENCE",
-    "REFSYSTEM",
-    "REQUIRED",
-    "RESTRICTION",
-    "ROTATION",
-    "SET",
-    "SIGN",
-    "STRAIGHTS",
-    "STRUCTURE",
-    "SUBDIVISION",
-    "SURFACE",
-    "SYMBOLOGY",
-    "TABLE",
-    "TEXT",
-    "THATAREA",
-    "THIS",
-    "THISAREA",
-    "TID",
-    "TIDSIZE",
-    "TO",
-    "TOPIC",
-    "TRANSFER",
-    "TRANSIENT",
-    "TRANSLATION",
-    "TYPE",
-    "UNDEFINED",
-    "UNION",
-    "UNIQUE",
-    "UNIT",
-    "UNQUALIFIED",
-    "URI",
-    "VALIGNMENT",
-    "VERSION",
-    "VERTEX",
-    "VERTEXINFO",
-    "VIEW",
-    "WHEN",
-    "WHERE",
-    "WITH",
-    "WITHOUT",
-];
+const RESERVED: &str = "\
+    ABSTRACT ACCORDING AGGREGATES AGGREGATION ALL AND ANY ANYCLASS ANYSTRUCTURE ARCS AREA AS ASSOCIATION \
+    AT ATTRIBUTE ATTRIBUTES BAG BASE BASED BASKET BINARY BLACKBOX BLANK BOOLEAN BY CARDINALITY CIRCULAR \
+    CLASS CLOCKWISE CODE CONSTRAINT CONSTRAINTS CONTINUE CONTINUOUS CONTOUR CONTRACTED COORD \
+    COUNTERCLOCKWISE DATE DEFAULT DEFINED DEGREES DEPENDS DERIVATIVES DERIVED DIRECTED DOMAIN END \
+    ENUMTREEVAL ENUMVAL EQUAL EXISTENCE EXTENDED EXTENDS EXTERNAL FINAL FIRST FIX FONT FORM FORMAT FREE \
+    FROM FUNCTION GRADS GRAPHIC HALIGNMENT HIDING IDENT IMPORTS IN INHERITANCE INSPECTION INTERLIS JOIN \
+    LAST LINE LINEATTR LINESIZE LIST LNBASE LOCAL MANDATORY METAOBJECT MODEL MTEXT NAME NO NOT NULL \
+    NUMERIC OBJECT OBJECTS OF OID ON OPTIONAL OR ORDERED OTHERS OVERLAPS PARAMETER PARENT PERIPHERY PI \
+    POLYLINE PROJECTION RADIANS REFERENCE REFSYSTEM REQUIRED RESTRICTION ROTATION SET SIGN STRAIGHTS \
+    STRUCTURE SUBDIVISION SURFACE SYMBOLOGY TABLE TEXT THATAREA THIS THISAREA TID TIDSIZE TO TOPIC \
+    TRANSFER TRANSIENT TRANSLATION TYPE UNDEFINED UNION UNIQUE UNIT UNQUALIFIED URI VALIGNMENT VERSION \
+    VERTEX VERTEXINFO VIEW WHEN WHERE WITH WITHOUT";
+
+fn reserved(word: &str) -> bool {
+    RESERVED.split_whitespace().any(|w| w == word)
+}
 
 fn lex(text: &str) -> Res<Lexed> {
     let c: Vec<char> = text.chars().collect();
@@ -463,36 +315,11 @@ fn hex4(c: &[char], at: usize) -> Option<(u32, usize)> {
     digits.chars().all(|d| d.is_ascii_hexdigit()).then(|| u32::from_str_radix(&digits, 16).ok()).flatten().map(|v| (v, 4))
 }
 
+/// The one-character symbols.
+const SINGLES: &str = ";:,.(){}[]=*-+/<>#~%@!\\?'^";
+
 fn single(ch: char) -> Option<&'static str> {
-    Some(match ch {
-        ';' => ";",
-        ':' => ":",
-        ',' => ",",
-        '.' => ".",
-        '(' => "(",
-        ')' => ")",
-        '{' => "{",
-        '}' => "}",
-        '[' => "[",
-        ']' => "]",
-        '=' => "=",
-        '*' => "*",
-        '-' => "-",
-        '+' => "+",
-        '/' => "/",
-        '<' => "<",
-        '>' => ">",
-        '#' => "#",
-        '~' => "~",
-        '%' => "%",
-        '@' => "@",
-        '!' => "!",
-        '\\' => "\\",
-        '?' => "?",
-        '\'' => "'",
-        '^' => "^",
-        _ => return None,
-    })
+    SINGLES.find(ch).map(|i| &SINGLES[i..=i])
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -782,7 +609,7 @@ impl Parser {
     fn domains(&mut self, out: &mut Vec<Domain>) -> Res<()> {
         // Domains until a reserved word, which opens another definition.
         while let Some(Tok::Id(k)) = self.peek() {
-            if RESERVED.contains(&k.as_str()) {
+            if reserved(k) {
                 break;
             }
             let mut domain = Domain { name: self.ident()?, extends: None, ty: None };
@@ -902,12 +729,12 @@ impl Parser {
         self.expect_kw("ASSOCIATION")?;
         let mut association = Association::default();
         let mut named = None;
-        if matches!(self.peek(), Some(Tok::Id(k)) if !RESERVED.contains(&k.as_str())) {
+        if matches!(self.peek(), Some(Tok::Id(k)) if !reserved(k)) {
             named = Some(self.ident()?);
         }
         association.has_oid = self.properties()?.iter().any(|f| f == "OID");
         if self.eat_kw("EXTENDS") {
-            association.extends = Some(self.qname()?);
+            self.qname()?;
         }
         if self.eat_kw("DERIVED") {
             self.expect_kw("FROM")?;
@@ -1092,7 +919,7 @@ impl Parser {
                     }
                     self.expect_kw("OF")?;
                     // Only structures go in a BAG or LIST (manual 2.6): `BAG OF BAG` is not one.
-                    if matches!(self.peek(), Some(Tok::Id(k)) if RESERVED.contains(&k.as_str()) && k != "ANYSTRUCTURE") {
+                    if matches!(self.peek(), Some(Tok::Id(k)) if reserved(k) && k != "ANYSTRUCTURE") {
                         return self.fail("a BAG or LIST holds a structure");
                     }
                     let of = self.structure_ref()?;
@@ -1113,7 +940,7 @@ impl Parser {
                         self.qname()?;
                     }
                     self.restriction()?;
-                    Ok(Type::Reference)
+                    Ok(Type::Text)
                 }
                 "ALL" => {
                     self.i += 1;
@@ -1162,13 +989,13 @@ impl Parser {
                 }
                 // `INTERLIS.XMLDate`: the predefined model is named like any other.
                 "INTERLIS" if matches!(self.peek_at(1), Some(Tok::Sym("."))) => Ok(Type::Named(self.qname()?)),
-                k if RESERVED.contains(&k) => Err(format!("line {line}: `{k}` does not start a type")),
+                k if reserved(k) => Err(format!("line {line}: `{k}` does not start a type")),
                 _ => Ok(Type::Named(self.qname()?)),
             },
             Tok::Sym("(") => {
-                let tree = self.enumeration(0)?;
+                self.enumeration(0)?;
                 let _ = self.eat_kw("ORDERED") || self.eat_kw("CIRCULAR");
-                Ok(Type::Enumeration(tree))
+                Ok(Type::Enumeration)
             }
             Tok::Num(_) | Tok::Sym("-" | "+") => {
                 let integer = self.numeric()?;
@@ -1334,28 +1161,27 @@ impl Parser {
         }
     }
 
-    /// `( element { , element } [ : FINAL ] )` or `( FINAL )`: the tree, at nesting `depth`.
-    fn enumeration(&mut self, depth: usize) -> Res<Vec<EnumNode>> {
+    /// `( element { , element } [ : FINAL ] )` or `( FINAL )`, at nesting `depth`: checked, not kept.
+    fn enumeration(&mut self, depth: usize) -> Res<()> {
         if depth >= MAX_NESTING {
             return self.fail(format!("enumerations nest deeper than {MAX_NESTING} levels"));
         }
         self.expect_sym("(")?;
-        let mut nodes = Vec::new();
         if self.is_kw("FINAL") && matches!(self.peek_at(1), Some(Tok::Sym(")"))) {
             self.i += 1;
         } else {
             loop {
-                if matches!(self.peek(), Some(Tok::Id(k)) if RESERVED.contains(&k.as_str())) {
+                if matches!(self.peek(), Some(Tok::Id(k)) if reserved(k)) {
                     return self.fail("an enumeration element is a name");
                 }
                 // `a.b` names an element of the base enumeration (manual 2.8.2).
-                let mut name = self.ident()?;
+                self.ident()?;
                 while self.eat_sym(".") {
-                    name.push('.');
-                    name.push_str(&self.ident()?);
+                    self.ident()?;
                 }
-                let children = if self.is_sym("(") { self.enumeration(depth + 1)? } else { Vec::new() };
-                nodes.push(EnumNode { name, children });
+                if self.is_sym("(") {
+                    self.enumeration(depth + 1)?;
+                }
                 if !self.eat_sym(",") {
                     break;
                 }
@@ -1364,8 +1190,7 @@ impl Parser {
                 self.expect_kw("FINAL")?;
             }
         }
-        self.expect_sym(")")?;
-        Ok(nodes)
+        self.expect_sym(")")
     }
 }
 
@@ -1767,7 +1592,7 @@ impl Catalog {
             Type::Numeric { integer: false } => Kind::Float,
             Type::Geometry => Kind::Geometry,
             Type::Collection(_) | Type::AnyStructure => Kind::Json,
-            Type::Text | Type::Enumeration(_) | Type::Reference => Kind::Text,
+            Type::Text | Type::Enumeration => Kind::Text,
             Type::Named(name) => match self.named(scope, name, depth)? {
                 Named::Domain(scope, ty) => match ty {
                     Some(ty) => self.kind_at(scope, ty, depth + 1)?,
@@ -1866,62 +1691,6 @@ impl Catalog {
             }
             _ => Ok(false),
         }
-    }
-
-    /// The values of an enumeration domain: its leaves, as the dotted paths a transfer file
-    /// writes (manual 2.8.2). An extension replaces the leaves it refines and adds what it
-    /// names; what it leaves alone stays.
-    #[cfg(test)]
-    pub(crate) fn enumeration_values(&self, scope: Scope<'_>, domain: &Domain) -> Vec<String> {
-        /// The sub-enumeration of the element a path names, which is made if it is new.
-        fn at<'a>(level: &'a mut Vec<EnumNode>, path: &[&str]) -> &'a mut Vec<EnumNode> {
-            let Some((first, rest)) = path.split_first() else { return level };
-            let at = match level.iter().position(|n| n.name == *first) {
-                Some(at) => at,
-                None => {
-                    level.push(EnumNode { name: (*first).to_string(), children: Vec::new() });
-                    level.len() - 1
-                }
-            };
-            at_children(&mut level[at], rest)
-        }
-        fn at_children<'a>(node: &'a mut EnumNode, rest: &[&str]) -> &'a mut Vec<EnumNode> {
-            at(&mut node.children, rest)
-        }
-        fn merge(into: &mut Vec<EnumNode>, with: &[EnumNode]) {
-            for node in with {
-                let path: Vec<&str> = node.name.split('.').collect();
-                merge(at(into, &path), &node.children);
-            }
-        }
-        fn leaves(nodes: &[EnumNode], prefix: &str, out: &mut Vec<String>) {
-            for n in nodes {
-                let path = if prefix.is_empty() { n.name.clone() } else { format!("{prefix}.{}", n.name) };
-                if n.children.is_empty() {
-                    out.push(path);
-                } else {
-                    leaves(&n.children, &path, out);
-                }
-            }
-        }
-        let mut chain = vec![domain];
-        let mut at = scope;
-        while let Some(base) = chain[chain.len() - 1].extends.as_deref() {
-            let Ok(Defined::Domain(s, d)) = self.lookup(at, base) else { break };
-            if chain.len() > MAX_NESTING {
-                break;
-            }
-            (at, chain) = (s, [chain, vec![d]].concat());
-        }
-        let mut tree = Vec::new();
-        for d in chain.iter().rev() {
-            if let Some(Type::Enumeration(nodes)) = &d.ty {
-                merge(&mut tree, nodes);
-            }
-        }
-        let mut out = Vec::new();
-        leaves(&tree, "", &mut out);
-        out
     }
 }
 
@@ -2079,21 +1848,10 @@ mod tests {
     // --- the rows of the audit (contract 27, section 3) ------------------------------------
 
     #[test]
-    fn ili_row_1_an_enumeration_that_extends_keeps_the_values_of_its_base() {
-        let c = catalog(
-            "DOMAIN Base = (X, Y, a (a1, a2));\n\
-             DOMAIN Ext EXTENDS Base = (Secuencial, Sin_Informacion, a (a3));\n\
-             DOMAIN Deeper EXTENDS Ext = (X (X1, X2));",
-        );
-        let m = &c.models[0];
-        let values = |name: &str| c.enumeration_values(scope(&c), m.domains.iter().find(|d| d.name == name).unwrap());
-        assert_eq!(values("Base"), ["X", "Y", "a.a1", "a.a2"]);
-        assert_eq!(values("Ext"), ["X", "Y", "a.a1", "a.a2", "a.a3", "Secuencial", "Sin_Informacion"]);
-        assert_eq!(
-            values("Deeper"),
-            ["X.X1", "X.X2", "Y", "a.a1", "a.a2", "a.a3", "Secuencial", "Sin_Informacion"],
-            "a leaf refined becomes a node"
-        );
+    fn ili_row_1_an_enumeration_that_extends_another_is_a_text_column_and_reads_whole() {
+        // The values are text in the file and are not checked against the model (contract 7), so what
+        // matters is that an extension, a refined leaf and a dotted element read and are text.
+        assert_eq!(domain_kind("DOMAIN Base = (X, Y, a (a1, a2)); DOMAIN D EXTENDS Base = (Secuencial, a (a3), X (X1, X2));"), Kind::Text);
     }
 
     fn roles(body: &str) -> Vec<Role> {
@@ -2133,12 +1891,9 @@ mod tests {
 
     #[test]
     fn ili_row_6_final_in_an_enumeration_is_not_an_element() {
-        let c = catalog("DOMAIN A = (a, b : FINAL); DOMAIN B = (a (FINAL), b); DOMAIN C = (a (x, y : FINAL), b); DOMAIN D = (FINAL);");
-        let values = |name: &str| c.enumeration_values(scope(&c), c.models[0].domains.iter().find(|d| d.name == name).unwrap());
-        assert_eq!(values("A"), ["a", "b"]);
-        assert_eq!(values("B"), ["a", "b"]);
-        assert_eq!(values("C"), ["a.x", "a.y", "b"]);
-        assert!(values("D").is_empty());
+        for ok in ["(a, b : FINAL)", "(a (FINAL), b)", "(a (x, y : FINAL), b)", "(FINAL)"] {
+            assert_eq!(domain_kind(&format!("DOMAIN D = {ok};")), Kind::Text, "{ok}");
+        }
         assert!(error(&model("DOMAIN A = (a, OTHERS);")).contains("an enumeration element is a name"));
     }
 

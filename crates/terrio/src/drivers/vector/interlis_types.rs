@@ -12,7 +12,7 @@
 //! counted, not enforced: a value that is missing is not an error, as the file is written as it is
 //! read.
 
-use super::ili::{Catalog, ClassRef, Kind, Scope};
+use super::ili::{Attribute, Catalog, ClassRef, Kind, Scope};
 use super::interlis::ClassName;
 use super::interlis_gpkg::{InterlisImport, TextColumn};
 use crate::{Error, Result};
@@ -83,21 +83,7 @@ impl Typing {
         let mut spatial = geometry.is_some();
         for r in catalog.attributes(class)? {
             let scope = Scope { model: r.model, topic: r.topic };
-            let kind = match catalog.kind(scope, &r.attribute.ty) {
-                Ok(kind) => kind,
-                // The model that defines the type was not given: the column is text.
-                Err(e) if !e.missing.is_empty() => {
-                    add_missing(report, e.missing);
-                    Kind::Text
-                }
-                Err(e) => {
-                    return Err(invalid(format!(
-                        "the type {} of {}.{} is not defined by the models given",
-                        e.name, class.class.name, r.attribute.name
-                    )));
-                }
-            };
-            let kind = match kind {
+            let kind = match resolve(catalog, scope, r.attribute, &class.class.name, report)? {
                 Kind::Geometry if geometry == Some(r.attribute.name.as_str()) => continue,
                 // Without geometry in the file, the first one is the geometry of the class.
                 Kind::Geometry if !spatial => {
@@ -139,19 +125,9 @@ impl Typing {
             let mut columns: Vec<Column> = association.roles.iter().map(|r| Column::new(&r.name, Kind::Text, false)).collect();
             for a in &association.attributes {
                 let scope = Scope { model, topic: Some(topic) };
-                let kind = match catalog.kind(scope, &a.ty) {
-                    Ok(Kind::Geometry) => Kind::Json,
-                    Ok(kind) => kind,
-                    Err(e) if !e.missing.is_empty() => {
-                        add_missing(report, e.missing);
-                        Kind::Text
-                    }
-                    Err(e) => {
-                        return Err(invalid(format!(
-                            "the type {} of {}.{} is not defined by the models given",
-                            e.name, association.name, a.name
-                        )));
-                    }
+                let kind = match resolve(catalog, scope, a, &association.name, report)? {
+                    Kind::Geometry => Kind::Json,
+                    kind => kind,
                 };
                 columns.push(Column::new(&a.name, kind, a.mandatory));
             }
@@ -247,6 +223,19 @@ impl Typing {
                 _ => FieldValue::Null,
             })
             .collect();
+    }
+}
+
+/// The kind of an attribute. A type whose model was not given makes the column text; one that no
+/// model defines is an error naming the attribute.
+fn resolve(catalog: &Catalog, scope: Scope<'_>, attribute: &Attribute, owner: &str, report: &mut InterlisImport) -> Result<Kind> {
+    match catalog.kind(scope, &attribute.ty) {
+        Ok(kind) => Ok(kind),
+        Err(e) if !e.missing.is_empty() => {
+            add_missing(report, e.missing);
+            Ok(Kind::Text)
+        }
+        Err(e) => Err(invalid(format!("the type {} of {owner}.{} is not defined by the models given", e.name, attribute.name))),
     }
 }
 
