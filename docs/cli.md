@@ -4041,8 +4041,9 @@ INTERLIS 2.3 models. Without it the output is the same as before.
 - A model the file names but `--models` lacks is in `missing_models`, and its classes are imported
   untyped. `IMPORTS` are resolved among the models given; one that is imported but not given makes
   the columns that depend on it text.
-- A model that is not valid INTERLIS 2.3, a type no model defines, or nesting deeper than 32 is an
-  error naming the file and line; the output is not written.
+- A model that is not valid INTERLIS 2.3, or nesting deeper than 32, is an error naming the file
+  and line. A type no model defines (or a domain that refers to itself) is an error naming the class
+  and attribute. The output is not written.
 
 ## GeoPackage repacking
 

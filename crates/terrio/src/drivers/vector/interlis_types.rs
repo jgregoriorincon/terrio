@@ -235,6 +235,7 @@ fn resolve(catalog: &Catalog, scope: Scope<'_>, attribute: &Attribute, owner: &s
             add_missing(report, e.missing);
             Ok(Kind::Text)
         }
+        Err(e) if e.limit => Err(invalid(format!("the type of {owner}.{} is {}", attribute.name, e.name))),
         Err(e) => Err(invalid(format!("the type {} of {owner}.{} is not defined by the models given", e.name, attribute.name))),
     }
 }

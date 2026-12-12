@@ -870,6 +870,27 @@ END M.
     }
 
     #[test]
+    fn xtf_import_with_models_says_why_a_type_cannot_be_resolved() {
+        let import = |domain: &str| {
+            let model = format!(
+                "INTERLIS 2.3;\nMODEL M (en) AT \"u\" VERSION \"1\" =\n  {domain}\n  TOPIC T = CLASS C = a : D; END C; END T;\nEND M.\n"
+            );
+            let files = vec![("m.ili".to_string(), model.into_bytes())];
+            import_interlis_gpkg_bytes(transfer(r#"<M.T BID="b"><M.T.C TID="1"><a>x</a></M.T.C></M.T>"#).as_bytes(), None, &files)
+                .err()
+                .unwrap()
+                .to_string()
+        };
+        let e = import("DOMAIN E = 1 .. 2;");
+        assert!(
+            e.contains("the type D of T.C.a is not defined by the models given") || e.contains("the type D of C.a is not defined"),
+            "{e}"
+        );
+        let e = import("DOMAIN D = D;");
+        assert!(e.contains("the type of C.a is") && !e.contains("not defined"), "{e}");
+    }
+
+    #[test]
     fn xtf_import_with_models_names_an_inherited_class_after_the_topic_that_defines_it() {
         let model = r#"INTERLIS 2.3;
 MODEL M (en) AT "u" VERSION "1" =

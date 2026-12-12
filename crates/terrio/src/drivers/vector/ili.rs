@@ -339,12 +339,8 @@ impl Parser {
     }
 
     fn fail<T>(&self, what: impl std::fmt::Display) -> Res<T> {
-        let at = match self.t.get(self.i) {
-            Some((Tok::Id(s) | Tok::Num(s), _)) => format!(" (at `{s}`)"),
-            Some((Tok::Str(s), _)) => format!(" (at \"{s}\")"),
-            Some((Tok::Sym(s), _)) => format!(" (at `{s}`)"),
-            None => " (at the end of the file)".into(),
-        };
+        // The text found is not echoed: a path that is not a model must not give its content back in an error.
+        let at = if self.t.get(self.i).is_none() { " (at the end of the file)" } else { "" };
         Err(format!("line {}: {what}{at}", self.line()))
     }
 
@@ -1266,6 +1262,8 @@ pub(crate) struct Scope<'a> {
 pub(crate) struct Unresolved {
     pub name: String,
     pub missing: Vec<String>,
+    /// The name cannot be resolved because of a limit or a cycle, not because nothing defines it.
+    pub limit: bool,
 }
 
 enum Defined<'a> {
@@ -1454,7 +1452,7 @@ impl Catalog {
                 _ => Vec::new(),
             };
             missing.sort();
-            Unresolved { name: name.to_string(), missing }
+            Unresolved { name: name.to_string(), missing, limit: false }
         })
     }
 
@@ -1596,7 +1594,7 @@ impl Catalog {
 
     fn kind_at(&self, scope: Scope<'_>, ty: &Type, depth: usize) -> std::result::Result<Kind, Unresolved> {
         if depth > MAX_NESTING {
-            return Err(Unresolved { name: format!("a domain (nested deeper than {MAX_NESTING})"), missing: Vec::new() });
+            return Err(Unresolved { name: format!("a domain (nested deeper than {MAX_NESTING})"), missing: Vec::new(), limit: true });
         }
         Ok(match ty {
             Type::Boolean => Kind::Boolean,
@@ -1642,7 +1640,7 @@ impl Catalog {
                     }
                 }
                 let _ = depth;
-                Err(Unresolved { name: format!("{name} (it extends itself)"), missing: Vec::new() })
+                Err(Unresolved { name: format!("{name} (it extends itself)"), missing: Vec::new(), limit: true })
             }
         }
     }
@@ -1754,6 +1752,12 @@ mod tests {
         parse(text.as_bytes()).unwrap_err().to_string()
     }
 
+    #[test]
+    fn ili_a_parse_error_does_not_echo_the_text_it_found() {
+        let e = error("INTERLIS 2.3; MODEL secret_token_value");
+        assert!(e.contains("line 1") && !e.contains("secret_token_value"), "{e}");
+    }
+
     fn scope(catalog: &Catalog) -> Scope<'_> {
         Scope { model: &catalog.models[0], topic: None }
     }
@@ -1857,11 +1861,9 @@ mod tests {
         assert!(error(&whole[..whole.len() - 8]).contains("line"), "{}", error(&whole[..whole.len() - 8]));
     }
 
-    // --- the rows of the audit (contract 27, section 3) ------------------------------------
-
     #[test]
-    fn ili_row_1_an_enumeration_that_extends_another_is_a_text_column_and_reads_whole() {
-        // The values are text in the file and are not checked against the model (contract 7), so what
+    fn ili_an_enumeration_that_extends_another_is_a_text_column_and_reads_whole() {
+        // The values are text in the file and are not checked against the model, so what
         // matters is that an extension, a refined leaf and a dotted element read and are text.
         assert_eq!(domain_kind("DOMAIN Base = (X, Y, a (a1, a2)); DOMAIN D EXTENDS Base = (Secuencial, a (a3), X (X1, X2));"), Kind::Text);
     }
@@ -1873,19 +1875,19 @@ mod tests {
     }
 
     #[test]
-    fn ili_row_2_a_star_cardinality_is_zero_to_many() {
+    fn ili_a_star_cardinality_is_zero_to_many() {
         let r = roles("X = a -- {*} A; b -- {0..*} B; c -- {1..*} A; d -- {2} B; e -- {0..1} A; f -- {3..5} B;");
         assert_eq!(r.iter().map(|r| r.max).collect::<Vec<_>>(), [None, None, None, Some(2), Some(1), Some(5)]);
     }
 
     #[test]
-    fn ili_row_3_a_role_without_cardinality_is_zero_to_many_and_a_composition_zero_to_one() {
+    fn ili_a_role_without_cardinality_is_zero_to_many_and_a_composition_zero_to_one() {
         let r = roles("X = a -- A; b -<> B; c -<#> A; d -<#> {1} B;");
         assert_eq!(r.iter().map(|r| r.max).collect::<Vec<_>>(), [None, None, Some(1), Some(1)]);
     }
 
     #[test]
-    fn ili_row_4_a_role_with_alternatives_or_restriction_keeps_every_class() {
+    fn ili_a_role_with_alternatives_or_restriction_keeps_every_class() {
         let r = roles("X = a -- A OR B; b -- ANYCLASS RESTRICTION (A; B); c (EXTENDED) -- B RESTRICTION (A) OR B;");
         assert_eq!(r[0].targets, ["A", "B"]);
         assert_eq!(r[1].targets, ["A", "B"]);
@@ -1893,7 +1895,7 @@ mod tests {
     }
 
     #[test]
-    fn ili_row_5_a_mandatory_text_domain_is_text() {
+    fn ili_a_mandatory_text_domain_is_text() {
         let m = one("DOMAIN X = MANDATORY TEXT*10; DOMAIN Y EXTENDS X = MANDATORY;");
         assert_eq!(m.domains[0].ty, Some(Type::Text));
         assert_eq!(m.domains[1].ty, None, "the type of its base");
@@ -1902,7 +1904,7 @@ mod tests {
     }
 
     #[test]
-    fn ili_row_6_final_in_an_enumeration_is_not_an_element() {
+    fn ili_final_in_an_enumeration_is_not_an_element() {
         for ok in ["(a, b : FINAL)", "(a (FINAL), b)", "(a (x, y : FINAL), b)", "(FINAL)"] {
             assert_eq!(domain_kind(&format!("DOMAIN D = {ok};")), Kind::Text, "{ok}");
         }
@@ -1910,7 +1912,7 @@ mod tests {
     }
 
     #[test]
-    fn ili_row_7_numbers_with_scaling_are_one_token() {
+    fn ili_numbers_with_scaling_are_one_token() {
         let tokens = |s: &str| lex(s).unwrap().tokens.into_iter().map(|t| t.0).collect::<Vec<_>>();
         assert_eq!(
             tokens("1E2 0.1e7 -0.123e-2 0.987E+10"),
@@ -1923,21 +1925,13 @@ mod tests {
     }
 
     #[test]
-    fn ili_row_8_9_10_strings_comments_and_explanations_are_in_their_own_tests() {
-        // Rows 8, 9 and 10 are `ili_strings_decode_the_escapes_of_the_manual`,
-        // `ili_a_string_a_comment_or_an_explanation_that_does_not_end_is_an_error_with_its_line`
-        // and `ili_explanations_are_comments_and_what_is_not_the_language_is_an_error`.
-        assert!(lex("\"\u{e9}\" // \u{e9} //").is_ok());
-    }
-
-    #[test]
-    fn ili_row_11_constraints_with_enumeration_constants_are_skipped_whole() {
+    fn ili_constraints_with_enumeration_constants_are_skipped_whole() {
         let m = one("TOPIC T = CLASS C = A : (a, b); MANDATORY CONSTRAINT A = #a OR A = #b; N : TEXT; END C; END T;");
         assert_eq!(m.topics[0].classes[0].attributes.iter().map(|a| a.name.as_str()).collect::<Vec<_>>(), ["A", "N"]);
     }
 
     #[test]
-    fn ili_row_12_uniqueness_constraints_of_every_form_are_skipped_whole() {
+    fn ili_uniqueness_constraints_of_every_form_are_skipped_whole() {
         let m = one("TOPIC T = STRUCTURE S = Z : TEXT; END S; CLASS C = A : TEXT; B : BAG OF S; UNIQUE A, B; UNIQUE WHERE A > 1 : A; \
              UNIQUE (LOCAL) B : Z; UNIQUE a->b; EXISTENCE CONSTRAINT A REQUIRED IN C : A OR C : B; SET CONSTRAINT WHERE A == 1 : A < 2; \
              CONSTRAINT <= 95 % A == 1; N : TEXT; END C; END T;");
@@ -1945,7 +1939,7 @@ mod tests {
     }
 
     #[test]
-    fn ili_row_13_oid_and_parameters_of_a_class_are_not_attributes() {
+    fn ili_oid_and_parameters_of_a_class_are_not_attributes() {
         let m = one("TOPIC T = CLASS C = OID AS INTERLIS.UUIDOID; A : TEXT; PARAMETER P : TEXT; Q : 1 .. 2; END C; \
              CLASS D = NO OID; B : TEXT; END D; END T;");
         assert_eq!(m.topics[0].classes[0].attributes.iter().map(|a| a.name.as_str()).collect::<Vec<_>>(), ["A"]);
@@ -1953,7 +1947,7 @@ mod tests {
     }
 
     #[test]
-    fn ili_row_14_a_numeric_type_is_whole_only_when_both_bounds_are() {
+    fn ili_a_numeric_type_is_whole_only_when_both_bounds_are() {
         assert_eq!(domain_kind("DOMAIN D = 0 .. 99.99;"), Kind::Float);
         assert_eq!(domain_kind("DOMAIN D = 0.00 .. 99;"), Kind::Float);
         assert_eq!(domain_kind("DOMAIN D = -5 .. 99;"), Kind::Integer);
@@ -1962,7 +1956,7 @@ mod tests {
     }
 
     #[test]
-    fn ili_row_15_numeric_alignments_enumval_and_pi_are_read_as_what_they_are() {
+    fn ili_numeric_alignments_enumval_and_pi_are_read_as_what_they_are() {
         assert_eq!(domain_kind("DOMAIN D = NUMERIC;"), Kind::Float);
         assert_eq!(domain_kind("DOMAIN D = HALIGNMENT;"), Kind::Text);
         assert_eq!(domain_kind("DOMAIN D = VALIGNMENT;"), Kind::Text);
@@ -1972,7 +1966,7 @@ mod tests {
     }
 
     #[test]
-    fn ili_row_16_nesting_is_bounded_with_an_error_that_names_the_line() {
+    fn ili_nesting_is_bounded_with_an_error_that_names_the_line() {
         let deep = format!("{}a{}", "a(".repeat(10_000), ")".repeat(10_000));
         let e = error(&model(&format!("DOMAIN D = ({deep});")));
         assert!(e.contains("line 3") && e.contains("deeper than 32"), "{e}");
@@ -1988,7 +1982,7 @@ mod tests {
     }
 
     #[test]
-    fn ili_row_17_valid_models_are_not_refused() {
+    fn ili_valid_models_are_not_refused() {
         let m = one("IMPORTS A, UNQUALIFIED B;\n\
              UNIT Meter [m] = 1 [INTERLIS.m]; Foot [ft] = 0.3048 [m];\n\
              FUNCTION F (X : TEXT) : TEXT;\n\
@@ -2017,7 +2011,7 @@ mod tests {
     }
 
     #[test]
-    fn ili_row_18_text_types_are_text() {
+    fn ili_text_types_are_text() {
         let c = catalog(
             "TOPIC T = CLASS C = A : NAME; B : URI; C : MTEXT*100; D : TEXT; E : OID ANY; F : BLACKBOX XML; G : CLASS RESTRICTION (C); END C; END T;",
         );
@@ -2025,14 +2019,6 @@ mod tests {
             assert_eq!(kind_of(&c, "T", "C", a), Kind::Text, "{a}");
         }
     }
-
-    #[test]
-    fn ili_row_19_is_covered_by_the_names_test() {
-        // Row 19 is `ili_names_are_ascii_start_with_a_letter_and_have_at_most_256_characters`.
-        assert!(lex("Name_1 a2").is_ok());
-    }
-
-    // --- what the audit found right, and what typing needs ----------------------------------
 
     #[test]
     fn ili_types_follow_the_manual_and_not_the_names_or_annotations() {
@@ -2065,9 +2051,13 @@ mod tests {
         let m = &c.models[0];
         let at = Scope { model: m, topic: m.topics.first() };
         let unresolved = |name: &str| c.kind(at, &Type::Named(name.into())).unwrap_err();
-        assert_eq!(unresolved("Missing"), Unresolved { name: "Missing".into(), missing: vec!["More".into()] });
-        assert_eq!(unresolved("Other.Dom"), Unresolved { name: "Other.Dom".into(), missing: vec!["Other".into()] });
-        assert_eq!(unresolved("Typo.Dom"), Unresolved { name: "Typo.Dom".into(), missing: vec![] }, "no import brings it: an error");
+        assert_eq!(unresolved("Missing"), Unresolved { name: "Missing".into(), missing: vec!["More".into()], limit: false });
+        assert_eq!(unresolved("Other.Dom"), Unresolved { name: "Other.Dom".into(), missing: vec!["Other".into()], limit: false });
+        assert_eq!(
+            unresolved("Typo.Dom"),
+            Unresolved { name: "Typo.Dom".into(), missing: vec![], limit: false },
+            "no import brings it: an error"
+        );
         let plain = catalog(SMALL);
         assert_eq!(plain.kind(scope(&plain), &Type::Named("Gone".into())).unwrap_err().missing, Vec::<String>::new());
     }
@@ -2179,12 +2169,10 @@ mod tests {
         let mut files: Vec<(String, Vec<u8>)> = std::fs::read_dir(&dir)
             .unwrap()
             .map(|e| e.unwrap().path())
-            .filter(|p| p.extension().is_some_and(|e| e == "ili"))
+            .filter(|p| p.extension().is_some_and(|e| e.eq_ignore_ascii_case("ili")))
             .map(|p| (p.display().to_string(), std::fs::read(&p).unwrap()))
             .collect();
         files.sort();
-        // Copies of one file (`_0`, other case) are the same model, kept once.
-        let unique = files;
         let describe = |c: &Catalog| {
             let mut out: Vec<String> = Vec::new();
             for m in &c.models {
@@ -2208,8 +2196,8 @@ mod tests {
             out.sort();
             out
         };
-        let forward = Catalog::from_files(&unique).unwrap();
-        let mut reversed = unique.clone();
+        let forward = Catalog::from_files(&files).unwrap();
+        let mut reversed = files.clone();
         reversed.reverse();
         let backward = Catalog::from_files(&reversed).unwrap();
         assert_eq!(describe(&forward), describe(&backward));
@@ -2223,8 +2211,6 @@ mod tests {
                 .is_some()
         );
     }
-
-    // --- what the adversarial review found ------------------------------------------------------
 
     #[test]
     fn ili_domains_that_refer_to_themselves_are_an_error_and_not_a_crash() {
