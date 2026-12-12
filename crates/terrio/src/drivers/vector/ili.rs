@@ -1,0 +1,2398 @@
+// SPDX-FileCopyrightText: Copyright (c) 2026 Qiusheng Wu and Terrio contributors
+// SPDX-License-Identifier: MIT
+
+//! The part of the INTERLIS 2.3 language (`.ili` models) that says how a transfer file is typed:
+//! models, topics, classes, structures, associations, attributes and domains, read from the
+//! reference manual (edition 2006-04-13, chapter 2).
+//!
+//! What is read is parsed to the manual's grammar and nothing is guessed: a construct the reader
+//! does not know, a string or comment that does not end, a character outside the language, a
+//! model that stops short or nests deeper than [`MAX_NESTING`] is an error that names its line.
+//! What is only skipped, because it does not describe data, is skipped by its own end (units,
+//! functions, views, graphics, constraints, parameters and meta data baskets).
+//!
+//! The file is UTF-8, or Latin-1 when it is not (models in use have accented comments); outside
+//! comments and strings the language is ASCII (manual 2.2.1).
+//!
+//! Written from the manual; no code is translated.
+
+use super::xml;
+use crate::{Error, Result};
+
+/// The deepest nesting of enumerations read, and of definitions followed through domains,
+/// structures and base classes. Real models nest 3 levels.
+pub(crate) const MAX_NESTING: usize = 32;
+
+/// The longest name (manual 2.2.2).
+const MAX_NAME: usize = 256;
+
+#[derive(Debug, Clone, PartialEq)]
+enum Tok {
+    Id(String),
+    Num(String),
+    Str(String),
+    Sym(&'static str),
+}
+
+/// A model: its imports, topics, and the domains and structures that live outside any topic.
+#[derive(Debug, Clone, Default)]
+pub(crate) struct Model {
+    pub name: String,
+    pub imports: Vec<Import>,
+    pub domains: Vec<Domain>,
+    /// Classes and structures outside any topic.
+    pub classes: Vec<Class>,
+    pub topics: Vec<Topic>,
+}
+
+#[derive(Debug, Clone)]
+pub(crate) struct Import {
+    pub model: String,
+    pub unqualified: bool,
+}
+
+#[derive(Debug, Clone, Default)]
+pub(crate) struct Topic {
+    pub name: String,
+    pub is_abstract: bool,
+    pub extends: Option<String>,
+    pub domains: Vec<Domain>,
+    /// Classes and structures.
+    pub classes: Vec<Class>,
+    pub associations: Vec<Association>,
+}
+
+#[derive(Debug, Clone, Default)]
+pub(crate) struct Class {
+    pub name: String,
+    pub is_structure: bool,
+    pub is_abstract: bool,
+    /// `(EXTENDED)`: the class of the same name in the base topic, extended.
+    pub extended: bool,
+    pub extends: Option<String>,
+    pub attributes: Vec<Attribute>,
+}
+
+#[derive(Debug, Clone)]
+pub(crate) struct Domain {
+    pub name: String,
+    pub extends: Option<String>,
+    /// `None`: `= MANDATORY;` alone, which takes the type of the base domain.
+    pub ty: Option<Type>,
+}
+
+#[derive(Debug, Clone)]
+pub(crate) struct Attribute {
+    pub name: String,
+    pub mandatory: bool,
+    pub ty: Type,
+}
+
+#[derive(Debug, Clone, Default)]
+pub(crate) struct Association {
+    /// The name given, or the names of the roles one after another (manual 2.7.1).
+    pub name: String,
+    pub extends: Option<String>,
+    /// `(OID)` or `OID AS`: the association has identifiers of its own, so it is not embedded.
+    pub has_oid: bool,
+    pub roles: Vec<Role>,
+    pub attributes: Vec<Attribute>,
+}
+
+#[derive(Debug, Clone)]
+pub(crate) struct Role {
+    pub name: String,
+    /// The classes the role may point to: its alternatives (`OR`), each narrowed by `RESTRICTION`.
+    pub targets: Vec<String>,
+    /// The most objects a role admits; `None` is unbounded.
+    pub max: Option<u32>,
+}
+
+/// An enumeration element with its sub-enumeration.
+#[derive(Debug, Clone, PartialEq, Default)]
+pub(crate) struct EnumNode {
+    pub name: String,
+    pub children: Vec<EnumNode>,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) enum Type {
+    /// `TEXT`, `MTEXT`, `NAME`, `URI`, formatted values, object identifiers, black boxes, class
+    /// types and text alignments: values written as text.
+    Text,
+    Boolean,
+    /// `integer`: the bounds are whole numbers, written without scaling.
+    Numeric {
+        integer: bool,
+    },
+    Enumeration(Vec<EnumNode>),
+    /// `COORD`, `POLYLINE`, `SURFACE` and `AREA`.
+    Geometry,
+    /// A domain, structure or class, by the name written.
+    Named(String),
+    /// `BAG` or `LIST` of structures.
+    Collection(Box<Type>),
+    /// `ANYSTRUCTURE`.
+    AnyStructure,
+    /// `REFERENCE TO`.
+    Reference,
+}
+
+// ---------------------------------------------------------------------------------------------
+// Lexer
+
+type Res<T> = std::result::Result<T, String>;
+
+#[derive(Debug)]
+struct Lexed {
+    tokens: Vec<(Tok, u32)>,
+    /// The line where the text ends.
+    end: u32,
+}
+
+fn is_blank(c: char) -> bool {
+    matches!(c, ' ' | '\t' | '\r' | '\n' | '\u{b}' | '\u{c}')
+}
+
+/// The reserved words (manual 2.2.7).
+const RESERVED: &[&str] = &[
+    "ABSTRACT",
+    "ACCORDING",
+    "AGGREGATES",
+    "AGGREGATION",
+    "ALL",
+    "AND",
+    "ANY",
+    "ANYCLASS",
+    "ANYSTRUCTURE",
+    "ARCS",
+    "AREA",
+    "AS",
+    "ASSOCIATION",
+    "AT",
+    "ATTRIBUTE",
+    "ATTRIBUTES",
+    "BAG",
+    "BASE",
+    "BASED",
+    "BASKET",
+    "BINARY",
+    "BLACKBOX",
+    "BLANK",
+    "BOOLEAN",
+    "BY",
+    "CARDINALITY",
+    "CIRCULAR",
+    "CLASS",
+    "CLOCKWISE",
+    "CODE",
+    "CONSTRAINT",
+    "CONSTRAINTS",
+    "CONTINUE",
+    "CONTINUOUS",
+    "CONTOUR",
+    "CONTRACTED",
+    "COORD",
+    "COORD2",
+    "COORD3",
+    "COUNTERCLOCKWISE",
+    "DATE",
+    "DEFAULT",
+    "DEFINED",
+    "DEGREES",
+    "DEPENDS",
+    "DERIVATIVES",
+    "DERIVED",
+    "DIM1",
+    "DIM2",
+    "DIRECTED",
+    "DOMAIN",
+    "END",
+    "ENUMTREEVAL",
+    "ENUMVAL",
+    "EQUAL",
+    "EXISTENCE",
+    "EXTENDED",
+    "EXTENDS",
+    "EXTERNAL",
+    "FINAL",
+    "FIRST",
+    "FIX",
+    "FONT",
+    "FORM",
+    "FORMAT",
+    "FREE",
+    "FROM",
+    "FUNCTION",
+    "GRADS",
+    "GRAPHIC",
+    "HALIGNMENT",
+    "HIDING",
+    "I16",
+    "I32",
+    "IDENT",
+    "IMPORTS",
+    "IN",
+    "INHERITANCE",
+    "INSPECTION",
+    "INTERLIS",
+    "JOIN",
+    "LAST",
+    "LINE",
+    "LINEATTR",
+    "LINESIZE",
+    "LIST",
+    "LNBASE",
+    "LOCAL",
+    "MANDATORY",
+    "METAOBJECT",
+    "MODEL",
+    "MTEXT",
+    "NAME",
+    "NO",
+    "NOT",
+    "NULL",
+    "NUMERIC",
+    "OBJECT",
+    "OBJECTS",
+    "OF",
+    "OID",
+    "ON",
+    "OPTIONAL",
+    "OR",
+    "ORDERED",
+    "OTHERS",
+    "OVERLAPS",
+    "PARAMETER",
+    "PARENT",
+    "PERIPHERY",
+    "PI",
+    "POLYLINE",
+    "PROJECTION",
+    "RADIANS",
+    "REFERENCE",
+    "REFSYSTEM",
+    "REQUIRED",
+    "RESTRICTION",
+    "ROTATION",
+    "SET",
+    "SIGN",
+    "STRAIGHTS",
+    "STRUCTURE",
+    "SUBDIVISION",
+    "SURFACE",
+    "SYMBOLOGY",
+    "TABLE",
+    "TEXT",
+    "THATAREA",
+    "THIS",
+    "THISAREA",
+    "TID",
+    "TIDSIZE",
+    "TO",
+    "TOPIC",
+    "TRANSFER",
+    "TRANSIENT",
+    "TRANSLATION",
+    "TYPE",
+    "UNDEFINED",
+    "UNION",
+    "UNIQUE",
+    "UNIT",
+    "UNQUALIFIED",
+    "URI",
+    "VALIGNMENT",
+    "VERSION",
+    "VERTEX",
+    "VERTEXINFO",
+    "VIEW",
+    "WHEN",
+    "WHERE",
+    "WITH",
+    "WITHOUT",
+];
+
+fn lex(text: &str) -> Res<Lexed> {
+    let c: Vec<char> = text.chars().collect();
+    let (mut i, mut line) = (0usize, 1u32);
+    let mut tokens: Vec<(Tok, u32)> = Vec::new();
+    while i < c.len() {
+        let ch = c[i];
+        let next = c.get(i + 1).copied();
+        match ch {
+            '\n' => {
+                line += 1;
+                i += 1;
+            }
+            _ if is_blank(ch) => i += 1,
+            // A block comment does not nest (manual 2.2.8.2) and must end.
+            '/' if next == Some('*') => {
+                let opened = line;
+                i += 2;
+                loop {
+                    match (c.get(i), c.get(i + 1)) {
+                        (Some('*'), Some('/')) => break,
+                        (Some(&x), _) => {
+                            line += u32::from(x == '\n');
+                            i += 1;
+                        }
+                        (None, _) => return Err(format!("line {opened}: a /* comment does not end")),
+                    }
+                }
+                i += 2;
+            }
+            // A line comment, which includes `!!@` annotations: they say nothing of the data.
+            '!' if next == Some('!') => {
+                while i < c.len() && c[i] != '\n' {
+                    i += 1;
+                }
+            }
+            // An explanation, `// ... //` (manual 2.2.6), is a comment too.
+            '/' if next == Some('/') => {
+                let opened = line;
+                i += 2;
+                loop {
+                    match (c.get(i), c.get(i + 1)) {
+                        (Some('/'), Some('/')) => break,
+                        (Some(&x), _) => {
+                            line += u32::from(x == '\n');
+                            i += 1;
+                        }
+                        (None, _) => return Err(format!("line {opened}: a // explanation does not end")),
+                    }
+                }
+                i += 2;
+            }
+            '"' => {
+                let opened = line;
+                let mut s = String::new();
+                i += 1;
+                loop {
+                    match c.get(i) {
+                        Some('"') => break,
+                        None | Some('\n') => return Err(format!("line {opened}: a string does not end on its line")),
+                        Some('\\') => {
+                            i += 1;
+                            match c.get(i) {
+                                Some('"') => s.push('"'),
+                                Some('\\') => s.push('\\'),
+                                Some('u') => {
+                                    let (unit, used) =
+                                        hex4(&c, i + 1).ok_or_else(|| format!("line {line}: \\u needs four hexadecimal digits"))?;
+                                    i += used;
+                                    // Beyond U+FFFF the text gives two surrogates.
+                                    if (0xd800..0xdc00).contains(&unit) {
+                                        let low = (c.get(i + 1) == Some(&'\\') && c.get(i + 2) == Some(&'u'))
+                                            .then(|| hex4(&c, i + 3))
+                                            .flatten()
+                                            .filter(|(low, _)| (0xdc00..0xe000).contains(low))
+                                            .ok_or_else(|| format!("line {line}: a high surrogate without its low one"))?;
+                                        i += 2 + low.1;
+                                        s.push(char::from_u32(0x10000 + ((unit - 0xd800) << 10) + (low.0 - 0xdc00)).unwrap_or('\u{fffd}'));
+                                    } else {
+                                        s.push(char::from_u32(unit).ok_or_else(|| format!("line {line}: a lone surrogate in a string"))?);
+                                    }
+                                }
+                                _ => return Err(format!("line {line}: a string allows only \\\", \\\\ and \\u")),
+                            }
+                            i += 1;
+                        }
+                        Some(&x) => {
+                            s.push(x);
+                            i += 1;
+                        }
+                    }
+                }
+                i += 1;
+                tokens.push((Tok::Str(s), opened));
+            }
+            _ if ch.is_ascii_digit() => {
+                let start = i;
+                while c.get(i).is_some_and(char::is_ascii_digit) {
+                    i += 1;
+                }
+                // A decimal point is part of the number only when digits follow it (not `..`).
+                if c.get(i) == Some(&'.') && c.get(i + 1).is_some_and(char::is_ascii_digit) {
+                    i += 1;
+                    while c.get(i).is_some_and(char::is_ascii_digit) {
+                        i += 1;
+                    }
+                }
+                // Scaling (manual 2.2.4): `1E2`, `0.1e7`, `0.987e-100`.
+                if matches!(c.get(i), Some('e' | 'E')) {
+                    let sign = usize::from(matches!(c.get(i + 1), Some('+' | '-')));
+                    if c.get(i + 1 + sign).is_some_and(char::is_ascii_digit) {
+                        i += 1 + sign;
+                        while c.get(i).is_some_and(char::is_ascii_digit) {
+                            i += 1;
+                        }
+                    }
+                }
+                tokens.push((Tok::Num(c[start..i].iter().collect()), line));
+            }
+            _ if ch.is_ascii_alphabetic() => {
+                let start = i;
+                while c.get(i).is_some_and(|x| x.is_ascii_alphanumeric() || *x == '_') {
+                    i += 1;
+                }
+                if i - start > MAX_NAME {
+                    return Err(format!("line {line}: a name is longer than {MAX_NAME} characters"));
+                }
+                tokens.push((Tok::Id(c[start..i].iter().collect()), line));
+            }
+            _ => {
+                let rest: String = c[i..(i + 4).min(c.len())].iter().collect();
+                let multi =
+                    ["-<#>", "-<>", "..", "--", "->", ":=", "<=", ">=", "==", "!=", "<>", ">>"].into_iter().find(|s| rest.starts_with(s));
+                let (sym, len) = match multi {
+                    Some(sym) => (sym, sym.len()),
+                    None => (single(ch).ok_or_else(|| format!("line {line}: the character {ch:?} is not part of the language"))?, 1),
+                };
+                tokens.push((Tok::Sym(sym), line));
+                i += len;
+            }
+        }
+    }
+    Ok(Lexed { tokens, end: line })
+}
+
+/// Four hexadecimal digits from `at`: the value, and the characters used (4).
+fn hex4(c: &[char], at: usize) -> Option<(u32, usize)> {
+    let digits: String = c.get(at..at + 4)?.iter().collect();
+    digits.chars().all(|d| d.is_ascii_hexdigit()).then(|| u32::from_str_radix(&digits, 16).ok()).flatten().map(|v| (v, 4))
+}
+
+fn single(ch: char) -> Option<&'static str> {
+    Some(match ch {
+        ';' => ";",
+        ':' => ":",
+        ',' => ",",
+        '.' => ".",
+        '(' => "(",
+        ')' => ")",
+        '{' => "{",
+        '}' => "}",
+        '[' => "[",
+        ']' => "]",
+        '=' => "=",
+        '*' => "*",
+        '-' => "-",
+        '+' => "+",
+        '/' => "/",
+        '<' => "<",
+        '>' => ">",
+        '#' => "#",
+        '~' => "~",
+        '%' => "%",
+        '@' => "@",
+        '!' => "!",
+        '\\' => "\\",
+        '?' => "?",
+        '\'' => "'",
+        '^' => "^",
+        _ => return None,
+    })
+}
+
+// ---------------------------------------------------------------------------------------------
+// Parser
+
+struct Parser {
+    t: Vec<(Tok, u32)>,
+    end: u32,
+    i: usize,
+}
+
+impl Parser {
+    fn line(&self) -> u32 {
+        self.t.get(self.i).map_or(self.end, |t| t.1)
+    }
+
+    fn fail<T>(&self, what: impl std::fmt::Display) -> Res<T> {
+        let at = match self.t.get(self.i) {
+            Some((Tok::Id(s) | Tok::Num(s), _)) => format!(" (at `{s}`)"),
+            Some((Tok::Str(s), _)) => format!(" (at \"{s}\")"),
+            Some((Tok::Sym(s), _)) => format!(" (at `{s}`)"),
+            None => " (at the end of the file)".into(),
+        };
+        Err(format!("line {}: {what}{at}", self.line()))
+    }
+
+    fn peek(&self) -> Option<&Tok> {
+        self.t.get(self.i).map(|t| &t.0)
+    }
+
+    fn peek_at(&self, k: usize) -> Option<&Tok> {
+        self.t.get(self.i + k).map(|t| &t.0)
+    }
+
+    fn is_kw(&self, kw: &str) -> bool {
+        matches!(self.peek(), Some(Tok::Id(s)) if s == kw)
+    }
+
+    fn is_sym(&self, sym: &str) -> bool {
+        matches!(self.peek(), Some(Tok::Sym(s)) if *s == sym)
+    }
+
+    fn eat_kw(&mut self, kw: &str) -> bool {
+        let found = self.is_kw(kw);
+        self.i += usize::from(found);
+        found
+    }
+
+    fn eat_sym(&mut self, sym: &str) -> bool {
+        let found = self.is_sym(sym);
+        self.i += usize::from(found);
+        found
+    }
+
+    fn expect_sym(&mut self, sym: &str) -> Res<()> {
+        if self.eat_sym(sym) { Ok(()) } else { self.fail(format!("expected `{sym}`")) }
+    }
+
+    fn expect_kw(&mut self, kw: &str) -> Res<()> {
+        if self.eat_kw(kw) { Ok(()) } else { self.fail(format!("expected `{kw}`")) }
+    }
+
+    fn ident(&mut self) -> Res<String> {
+        match self.peek() {
+            Some(Tok::Id(s)) => {
+                let s = s.clone();
+                self.i += 1;
+                Ok(s)
+            }
+            _ => self.fail("expected a name"),
+        }
+    }
+
+    fn string(&mut self) -> Res<String> {
+        match self.peek() {
+            Some(Tok::Str(s)) => {
+                let s = s.clone();
+                self.i += 1;
+                Ok(s)
+            }
+            _ => self.fail("expected a string"),
+        }
+    }
+
+    /// `A.B.C`.
+    fn qname(&mut self) -> Res<String> {
+        let mut name = self.ident()?;
+        while self.is_sym(".") && matches!(self.peek_at(1), Some(Tok::Id(_))) {
+            self.i += 1;
+            name.push('.');
+            name.push_str(&self.ident()?);
+        }
+        Ok(name)
+    }
+
+    /// Skips to the `;` that ends the statement, and past it. Brackets must balance and the file
+    /// must not end first.
+    fn skip_statement(&mut self) -> Res<()> {
+        let mut depth = 0i32;
+        let start = self.line();
+        while let Some(tok) = self.peek() {
+            match tok {
+                Tok::Sym("(" | "[" | "{") => depth += 1,
+                Tok::Sym(")" | "]" | "}") => depth -= 1,
+                Tok::Sym(";") if depth <= 0 => {
+                    self.i += 1;
+                    return Ok(());
+                }
+                _ => {}
+            }
+            self.i += 1;
+        }
+        Err(format!("line {start}: a statement does not end with `;`"))
+    }
+
+    /// Skips a definition that closes with `END name ;` (views, graphics), whose body holds `;`.
+    fn skip_to_end(&mut self, name: &str) -> Res<()> {
+        let start = self.line();
+        while self.i < self.t.len() {
+            if self.is_kw("END")
+                && matches!(self.peek_at(1), Some(Tok::Id(n)) if n == name)
+                && matches!(self.peek_at(2), Some(Tok::Sym(";")))
+            {
+                self.i += 3;
+                return Ok(());
+            }
+            self.i += 1;
+        }
+        Err(format!("line {start}: `{name}` does not end with `END {name};`"))
+    }
+
+    /// `(ABSTRACT)`, `(EXTENDED, FINAL)`: the properties, if any.
+    fn properties(&mut self) -> Res<Vec<String>> {
+        let mut flags = Vec::new();
+        if self.eat_sym("(") {
+            loop {
+                flags.push(self.ident()?);
+                if !self.eat_sym(",") {
+                    break;
+                }
+            }
+            self.expect_sym(")")?;
+        }
+        Ok(flags)
+    }
+
+    fn models(&mut self) -> Res<Vec<Model>> {
+        // `INTERLIS 2.3;` (manual 2.3): other versions have other constructs.
+        self.expect_kw("INTERLIS")?;
+        match self.peek() {
+            Some(Tok::Num(v)) if v == "2.3" => self.i += 1,
+            _ => return self.fail("only INTERLIS 2.3 models are read"),
+        }
+        self.expect_sym(";")?;
+        let mut models = Vec::new();
+        while self.peek().is_some() {
+            models.push(self.model()?);
+        }
+        Ok(models)
+    }
+
+    fn model(&mut self) -> Res<Model> {
+        self.eat_kw("CONTRACTED");
+        let _ = self.eat_kw("TYPE") || self.eat_kw("REFSYSTEM") || self.eat_kw("SYMBOLOGY");
+        self.expect_kw("MODEL")?;
+        let mut model = Model { name: self.ident()?, ..Default::default() };
+        if self.eat_sym("(") {
+            self.ident()?;
+            self.expect_sym(")")?;
+        }
+        self.expect_kw("AT")?;
+        self.string()?;
+        self.expect_kw("VERSION")?;
+        self.string()?;
+        if self.eat_kw("TRANSLATION") {
+            self.expect_kw("OF")?;
+            self.ident()?;
+            if self.eat_sym("[") {
+                self.string()?;
+                self.expect_sym("]")?;
+            }
+        }
+        self.expect_sym("=")?;
+        loop {
+            match self.peek() {
+                None => return self.fail("the model does not end (`END` is missing)"),
+                Some(Tok::Id(k)) => match k.as_str() {
+                    "END" => {
+                        self.i += 1;
+                        if self.ident()? != model.name {
+                            self.i -= 1;
+                            return self.fail(format!("expected `END {}.`", model.name));
+                        }
+                        self.expect_sym(".")?;
+                        return Ok(model);
+                    }
+                    "IMPORTS" => {
+                        self.i += 1;
+                        loop {
+                            let unqualified = self.eat_kw("UNQUALIFIED");
+                            model.imports.push(Import { model: self.ident()?, unqualified });
+                            if !self.eat_sym(",") {
+                                break;
+                            }
+                        }
+                        self.expect_sym(";")?;
+                    }
+                    "TOPIC" => model.topics.push(self.topic()?),
+                    "VIEW" if matches!(self.peek_at(1), Some(Tok::Id(k)) if k == "TOPIC") => {
+                        self.i += 1;
+                        model.topics.push(self.topic()?);
+                    }
+                    "STRUCTURE" | "CLASS" => model.classes.push(self.class()?),
+                    _ => self.definition(&mut model.domains)?,
+                },
+                Some(_) => return self.fail("unexpected token in a model"),
+            }
+        }
+    }
+
+    /// A definition that a model and a topic share: domains, and what does not describe data.
+    fn definition(&mut self, domains: &mut Vec<Domain>) -> Res<()> {
+        let Some(Tok::Id(k)) = self.peek() else { return self.fail("unexpected token") };
+        match k.as_str() {
+            "DOMAIN" => {
+                self.i += 1;
+                self.domains(domains)
+            }
+            "UNIT" | "PARAMETER" => self.section(),
+            "LINE" if matches!(self.peek_at(1), Some(Tok::Id(k)) if k == "FORM") => self.section(),
+            "FUNCTION" | "SIGN" | "REFSYSTEM" => self.skip_statement(),
+            "VIEW" | "GRAPHIC" => {
+                self.i += 1;
+                let name = self.ident()?;
+                self.skip_to_end(&name)
+            }
+            "CONSTRAINTS" => {
+                let start = self.line();
+                while !(self.is_kw("END") && matches!(self.peek_at(1), Some(Tok::Sym(";")))) {
+                    if self.peek().is_none() {
+                        return Err(format!("line {start}: CONSTRAINTS OF does not end with `END;`"));
+                    }
+                    self.i += 1;
+                }
+                self.i += 2;
+                Ok(())
+            }
+            _ => self.fail("unknown definition"),
+        }
+    }
+
+    /// A section of statements that do not describe data (units, line forms, run time
+    /// parameters): each ends with `;`, and the section with the keyword of the next definition.
+    fn section(&mut self) -> Res<()> {
+        self.i += 1;
+        while let Some(Tok::Id(k)) = self.peek() {
+            if matches!(
+                k.as_str(),
+                "TOPIC"
+                    | "DOMAIN"
+                    | "STRUCTURE"
+                    | "CLASS"
+                    | "ASSOCIATION"
+                    | "END"
+                    | "IMPORTS"
+                    | "UNIT"
+                    | "FUNCTION"
+                    | "VIEW"
+                    | "GRAPHIC"
+                    | "CONSTRAINTS"
+                    | "SIGN"
+                    | "REFSYSTEM"
+                    | "PARAMETER"
+                    | "LINE"
+                    | "CONTRACTED"
+                    | "TYPE"
+                    | "MODEL"
+                    | "SYMBOLOGY"
+            ) {
+                break;
+            }
+            self.skip_statement()?;
+        }
+        Ok(())
+    }
+
+    fn domains(&mut self, out: &mut Vec<Domain>) -> Res<()> {
+        // Domains until a reserved word, which opens another definition.
+        while let Some(Tok::Id(k)) = self.peek() {
+            if RESERVED.contains(&k.as_str()) {
+                break;
+            }
+            let mut domain = Domain { name: self.ident()?, extends: None, ty: None };
+            self.properties()?;
+            if self.eat_kw("EXTENDS") {
+                domain.extends = Some(self.qname()?);
+            }
+            self.expect_sym("=")?;
+            if self.eat_kw("MANDATORY") {
+                if !self.is_sym(";") {
+                    domain.ty = Some(self.ty(false)?);
+                }
+            } else {
+                domain.ty = Some(self.ty(false)?);
+            }
+            self.expect_sym(";")?;
+            out.push(domain);
+        }
+        Ok(())
+    }
+
+    fn topic(&mut self) -> Res<Topic> {
+        self.expect_kw("TOPIC")?;
+        let mut topic = Topic { name: self.ident()?, ..Default::default() };
+        topic.is_abstract = self.properties()?.iter().any(|f| f == "ABSTRACT");
+        if self.eat_kw("EXTENDS") {
+            topic.extends = Some(self.qname()?);
+        }
+        self.expect_sym("=")?;
+        loop {
+            match self.peek() {
+                None => return self.fail("the topic does not end (`END` is missing)"),
+                Some(Tok::Id(k)) => match k.as_str() {
+                    "END" => {
+                        self.i += 1;
+                        if self.ident()? != topic.name {
+                            self.i -= 1;
+                            return self.fail(format!("expected `END {};`", topic.name));
+                        }
+                        self.expect_sym(";")?;
+                        return Ok(topic);
+                    }
+                    "BASKET" | "OID" | "DEPENDS" => self.skip_statement()?,
+                    "STRUCTURE" | "CLASS" => topic.classes.push(self.class()?),
+                    "ASSOCIATION" => topic.associations.push(self.association()?),
+                    _ => self.definition(&mut topic.domains)?,
+                },
+                Some(_) => return self.fail("unexpected token in a topic"),
+            }
+        }
+    }
+
+    fn class(&mut self) -> Res<Class> {
+        let is_structure = self.is_kw("STRUCTURE");
+        self.i += 1;
+        let mut class = Class { name: self.ident()?, is_structure, ..Default::default() };
+        let flags = self.properties()?;
+        class.is_abstract = flags.iter().any(|f| f == "ABSTRACT");
+        class.extended = flags.iter().any(|f| f == "EXTENDED");
+        if self.eat_kw("EXTENDS") {
+            class.extends = Some(self.qname()?);
+        }
+        self.expect_sym("=")?;
+        loop {
+            match self.peek() {
+                None => return self.fail(format!("`{}` does not end (`END` is missing)", class.name)),
+                Some(Tok::Id(k)) => match k.as_str() {
+                    "END" => {
+                        self.i += 1;
+                        if self.ident()? != class.name {
+                            self.i -= 1;
+                            return self.fail(format!("expected `END {};`", class.name));
+                        }
+                        self.expect_sym(";")?;
+                        return Ok(class);
+                    }
+                    "OID" | "NO" | "MANDATORY" | "CONSTRAINT" | "EXISTENCE" | "UNIQUE" | "SET" => self.skip_statement()?,
+                    "ATTRIBUTE" => self.i += 1,
+                    // Parameters have the form of attributes and are not part of the data.
+                    "PARAMETER" => {
+                        self.i += 1;
+                        while !self.is_kw("END") {
+                            if self.peek().is_none() {
+                                return self.fail("PARAMETER does not end");
+                            }
+                            self.skip_statement()?;
+                        }
+                    }
+                    "CONTINUOUS" | "SUBDIVISION" => self.i += 1,
+                    _ => class.attributes.push(self.attribute()?),
+                },
+                Some(_) => return self.fail("unexpected token in a class"),
+            }
+        }
+    }
+
+    fn attribute(&mut self) -> Res<Attribute> {
+        let name = self.ident()?;
+        self.properties()?;
+        self.expect_sym(":")?;
+        let mandatory = self.eat_kw("MANDATORY");
+        let ty = if mandatory && (self.is_sym(";") || self.is_sym(":=")) { Type::Text } else { self.ty(true)? };
+        // `:= factor, ...` computes the value in a view.
+        if self.eat_sym(":=") {
+            while !self.is_sym(";") {
+                if self.peek().is_none() {
+                    return self.fail("the attribute does not end with `;`");
+                }
+                self.i += 1;
+            }
+        }
+        self.expect_sym(";")?;
+        Ok(Attribute { name, mandatory, ty })
+    }
+
+    fn association(&mut self) -> Res<Association> {
+        self.expect_kw("ASSOCIATION")?;
+        let mut association = Association::default();
+        let mut named = None;
+        if matches!(self.peek(), Some(Tok::Id(k)) if !RESERVED.contains(&k.as_str())) {
+            named = Some(self.ident()?);
+        }
+        association.has_oid = self.properties()?.iter().any(|f| f == "OID");
+        if self.eat_kw("EXTENDS") {
+            association.extends = Some(self.qname()?);
+        }
+        if self.eat_kw("DERIVED") {
+            self.expect_kw("FROM")?;
+            self.qname()?;
+            while !self.is_sym("=") {
+                if self.peek().is_none() {
+                    return self.fail("the association has no `=`");
+                }
+                self.i += 1;
+            }
+        }
+        self.expect_sym("=")?;
+        loop {
+            match self.peek() {
+                None => return self.fail("the association does not end (`END` is missing)"),
+                Some(Tok::Id(k)) => match k.as_str() {
+                    "END" => {
+                        self.i += 1;
+                        if let Some(Tok::Id(_)) = self.peek()
+                            && Some(self.ident()?) != named
+                        {
+                            self.i -= 1;
+                            return self.fail("`END` names another association");
+                        }
+                        self.expect_sym(";")?;
+                        association.name = named.unwrap_or_else(|| association.roles.iter().map(|r| r.name.as_str()).collect());
+                        return Ok(association);
+                    }
+                    "OID" => {
+                        association.has_oid |= matches!(self.peek_at(1), Some(Tok::Id(k)) if k == "AS");
+                        self.skip_statement()?;
+                    }
+                    "NO" | "CARDINALITY" | "MANDATORY" | "CONSTRAINT" | "EXISTENCE" | "UNIQUE" | "SET" => self.skip_statement()?,
+                    "ATTRIBUTE" | "CONTINUOUS" | "SUBDIVISION" => self.i += 1,
+                    _ => {
+                        let role = matches!(self.peek_at(1), Some(Tok::Sym("--" | "-<>" | "-<#>")))
+                            || (matches!(self.peek_at(1), Some(Tok::Sym("("))) && self.role_ahead());
+                        if role {
+                            association.roles.push(self.role()?);
+                        } else {
+                            association.attributes.push(self.attribute()?);
+                        }
+                    }
+                },
+                Some(_) => return self.fail("unexpected token in an association"),
+            }
+        }
+    }
+
+    /// Whether the tokens ahead, `name (properties)`, are followed by a role's symbol.
+    fn role_ahead(&self) -> bool {
+        let mut k = 2;
+        while !matches!(self.peek_at(k), Some(Tok::Sym(")")) | None) {
+            k += 1;
+        }
+        matches!(self.peek_at(k + 1), Some(Tok::Sym("--" | "-<>" | "-<#>")))
+    }
+
+    fn role(&mut self) -> Res<Role> {
+        let name = self.ident()?;
+        self.properties()?;
+        let composition = self.is_sym("-<#>");
+        if !(self.eat_sym("--") || self.eat_sym("-<>") || self.eat_sym("-<#>")) {
+            return self.fail("expected a role (`--`, `-<>` or `-<#>`)");
+        }
+        // Manual 2.7.3: `{*}` is `{0..*}`; without cardinality `{0..*}`, and `{0..1}` for a
+        // composition.
+        let mut max = if composition { Some(1) } else { None };
+        if self.eat_sym("{") {
+            if self.eat_sym("*") {
+                max = None;
+            } else {
+                let low = self.count()?;
+                max = Some(low);
+                if self.eat_sym("..") {
+                    max = if self.eat_sym("*") { None } else { Some(self.count()?) };
+                }
+            }
+            self.expect_sym("}")?;
+        }
+        let mut targets = Vec::new();
+        loop {
+            let mut target = if self.eat_kw("ANYCLASS") { None } else { Some(self.qname()?) };
+            // `RESTRICTION (A; B)` narrows the alternative to those classes.
+            if self.eat_kw("RESTRICTION") {
+                self.expect_sym("(")?;
+                let mut restricted = Vec::new();
+                loop {
+                    restricted.push(self.qname()?);
+                    if !self.eat_sym(";") {
+                        break;
+                    }
+                }
+                self.expect_sym(")")?;
+                targets.extend(restricted);
+                target = None;
+            }
+            targets.extend(target);
+            if !self.eat_kw("OR") {
+                break;
+            }
+        }
+        if self.eat_sym(":=") {
+            self.skip_statement()?;
+        } else {
+            self.expect_sym(";")?;
+        }
+        Ok(Role { name, targets, max })
+    }
+
+    fn count(&mut self) -> Res<u32> {
+        match self.peek() {
+            Some(Tok::Num(n)) if n.bytes().all(|b| b.is_ascii_digit()) => {
+                let value = n.parse().or_else(|_| self.fail(format!("{n} is too large for a cardinality")))?;
+                self.i += 1;
+                Ok(value)
+            }
+            _ => self.fail("expected a whole number"),
+        }
+    }
+
+    /// The type of an attribute (`attribute`) or a domain, up to the `;` or `:=` that ends it.
+    fn ty(&mut self, attribute: bool) -> Res<Type> {
+        let line = self.line();
+        let Some(tok) = self.peek().cloned() else { return self.fail("expected a type") };
+        match tok {
+            Tok::Id(k) => match k.as_str() {
+                "TEXT" | "MTEXT" => {
+                    self.i += 1;
+                    if self.eat_sym("*") {
+                        self.count()?;
+                    }
+                    Ok(Type::Text)
+                }
+                "NAME" | "URI" | "HALIGNMENT" | "VALIGNMENT" => {
+                    self.i += 1;
+                    Ok(Type::Text)
+                }
+                "BOOLEAN" => {
+                    self.i += 1;
+                    Ok(Type::Boolean)
+                }
+                "NUMERIC" => {
+                    self.numeric()?;
+                    Ok(Type::Numeric { integer: false })
+                }
+                "COORD" => {
+                    self.i += 1;
+                    self.numeric()?;
+                    while self.eat_sym(",") {
+                        if self.eat_kw("ROTATION") {
+                            self.number_token()?;
+                            self.expect_sym("->")?;
+                            self.number_token()?;
+                        } else {
+                            self.numeric()?;
+                        }
+                    }
+                    Ok(Type::Geometry)
+                }
+                "DIRECTED" | "POLYLINE" | "SURFACE" | "AREA" => {
+                    self.line_type()?;
+                    Ok(Type::Geometry)
+                }
+                "PI" | "LNBASE" => {
+                    let integer = self.numeric()?;
+                    Ok(Type::Numeric { integer })
+                }
+                "BAG" | "LIST" => {
+                    if !attribute {
+                        return self.fail("a domain cannot be a BAG or a LIST");
+                    }
+                    self.i += 1;
+                    if self.eat_sym("{") {
+                        if !self.eat_sym("*") {
+                            self.count()?;
+                            if self.eat_sym("..") && !self.eat_sym("*") {
+                                self.count()?;
+                            }
+                        }
+                        self.expect_sym("}")?;
+                    }
+                    self.expect_kw("OF")?;
+                    // Only structures go in a BAG or LIST (manual 2.6): `BAG OF BAG` is not one.
+                    if matches!(self.peek(), Some(Tok::Id(k)) if RESERVED.contains(&k.as_str()) && k != "ANYSTRUCTURE") {
+                        return self.fail("a BAG or LIST holds a structure");
+                    }
+                    let of = self.structure_ref()?;
+                    Ok(Type::Collection(Box::new(of)))
+                }
+                "ANYSTRUCTURE" => {
+                    self.structure_ref()?;
+                    Ok(Type::AnyStructure)
+                }
+                "REFERENCE" => {
+                    self.i += 1;
+                    self.expect_kw("TO")?;
+                    if self.eat_sym("(") {
+                        self.expect_kw("EXTERNAL")?;
+                        self.expect_sym(")")?;
+                    }
+                    if !self.eat_kw("ANYCLASS") {
+                        self.qname()?;
+                    }
+                    self.restriction()?;
+                    Ok(Type::Reference)
+                }
+                "ALL" => {
+                    self.i += 1;
+                    self.expect_kw("OF")?;
+                    self.qname()?;
+                    Ok(Type::Text)
+                }
+                "OID" => {
+                    self.i += 1;
+                    if !self.eat_kw("ANY") {
+                        self.ty(false)?;
+                    }
+                    Ok(Type::Text)
+                }
+                "BLACKBOX" => {
+                    self.i += 1;
+                    if !(self.eat_kw("XML") || self.eat_kw("BINARY")) {
+                        return self.fail("expected XML or BINARY");
+                    }
+                    Ok(Type::Text)
+                }
+                "CLASS" | "STRUCTURE" => {
+                    self.i += 1;
+                    self.restriction()?;
+                    Ok(Type::Text)
+                }
+                "ATTRIBUTE" => {
+                    self.i += 1;
+                    if self.eat_kw("OF") {
+                        if self.eat_sym("@") {
+                            self.ident()?;
+                        } else {
+                            self.qname()?;
+                        }
+                    }
+                    self.restriction()?;
+                    Ok(Type::Text)
+                }
+                "FORMAT" => {
+                    self.format_type()?;
+                    Ok(Type::Text)
+                }
+                // `INTERLIS.XMLDate`: the predefined model is named like any other.
+                "INTERLIS" if matches!(self.peek_at(1), Some(Tok::Sym("."))) => Ok(Type::Named(self.qname()?)),
+                k if RESERVED.contains(&k) => Err(format!("line {line}: `{k}` does not start a type")),
+                _ => Ok(Type::Named(self.qname()?)),
+            },
+            Tok::Sym("(") => {
+                let tree = self.enumeration(0)?;
+                let _ = self.eat_kw("ORDERED") || self.eat_kw("CIRCULAR");
+                Ok(Type::Enumeration(tree))
+            }
+            Tok::Num(_) | Tok::Sym("-" | "+") => {
+                let integer = self.numeric()?;
+                Ok(Type::Numeric { integer })
+            }
+            Tok::Str(_) => {
+                // `"min" .. "max"`: a formatted domain by its limits.
+                self.string()?;
+                self.expect_sym("..")?;
+                self.string()?;
+                Ok(Type::Text)
+            }
+            Tok::Sym(_) => self.fail("expected a type"),
+        }
+    }
+
+    /// `[ RESTRICTION ( ref { ; ref } ) ]`.
+    fn restriction(&mut self) -> Res<()> {
+        if self.eat_kw("RESTRICTION") {
+            self.expect_sym("(")?;
+            loop {
+                self.qname()?;
+                if !self.eat_sym(";") {
+                    break;
+                }
+            }
+            self.expect_sym(")")?;
+        }
+        Ok(())
+    }
+
+    /// `StructureRef | ANYSTRUCTURE`, then `[ RESTRICTION (...) ]`.
+    fn structure_ref(&mut self) -> Res<Type> {
+        let ty = if self.eat_kw("ANYSTRUCTURE") { Type::AnyStructure } else { Type::Named(self.qname()?) };
+        self.restriction()?;
+        Ok(ty)
+    }
+
+    /// `FORMAT BASED ON struct ( ... ) [ "min" .. "max" ]` and `FORMAT domain "min" .. "max"`.
+    fn format_type(&mut self) -> Res<()> {
+        self.expect_kw("FORMAT")?;
+        if self.eat_kw("BASED") {
+            self.expect_kw("ON")?;
+            self.qname()?;
+            self.expect_sym("(")?;
+            let start = self.line();
+            while !self.eat_sym(")") {
+                if self.peek().is_none() {
+                    return Err(format!("line {start}: the format does not end with `)`"));
+                }
+                self.i += 1;
+            }
+        } else {
+            self.qname()?;
+        }
+        if matches!(self.peek(), Some(Tok::Str(_))) {
+            self.string()?;
+            self.expect_sym("..")?;
+            self.string()?;
+        }
+        Ok(())
+    }
+
+    /// `[DIRECTED] POLYLINE|SURFACE|AREA [WITH (forms)] [VERTEX domain] [WITHOUT OVERLAPS > dec]
+    /// [LINE ATTRIBUTES structure]` (manual 2.8.12.2).
+    fn line_type(&mut self) -> Res<()> {
+        self.eat_kw("DIRECTED");
+        if !(self.eat_kw("POLYLINE") || self.eat_kw("SURFACE") || self.eat_kw("AREA")) {
+            return self.fail("expected POLYLINE, SURFACE or AREA");
+        }
+        if self.eat_kw("WITH") {
+            self.expect_sym("(")?;
+            loop {
+                self.qname()?;
+                if !self.eat_sym(",") {
+                    break;
+                }
+            }
+            self.expect_sym(")")?;
+        }
+        if self.eat_kw("VERTEX") {
+            self.qname()?;
+        }
+        if self.eat_kw("WITHOUT") {
+            self.expect_kw("OVERLAPS")?;
+            self.expect_sym(">")?;
+            self.bound()?;
+        }
+        if self.is_kw("LINE") && matches!(self.peek_at(1), Some(Tok::Id(k)) if k == "ATTRIBUTES") {
+            self.i += 2;
+            self.qname()?;
+        }
+        Ok(())
+    }
+
+    /// A numeric type: `min .. max`, or `NUMERIC`, and what may follow (`CIRCULAR`, a unit, an
+    /// orientation or a reference system). Whether its bounds are whole numbers.
+    fn numeric(&mut self) -> Res<bool> {
+        let integer = if self.eat_kw("NUMERIC") {
+            false
+        } else {
+            let low = self.bound()?;
+            self.expect_sym("..")?;
+            let high = self.bound()?;
+            low && high
+        };
+        self.eat_kw("CIRCULAR");
+        if self.eat_sym("[") {
+            let start = self.line();
+            while !self.eat_sym("]") {
+                if self.peek().is_none() {
+                    return Err(format!("line {start}: the unit does not end with `]`"));
+                }
+                self.i += 1;
+            }
+        }
+        if !(self.eat_kw("CLOCKWISE") || self.eat_kw("COUNTERCLOCKWISE")) {
+            // `{ metaobject [axis] }` or `< coordinate domain [axis] >`.
+            let close = if self.is_sym("{") {
+                "}"
+            } else if self.is_sym("<") {
+                ">"
+            } else {
+                return Ok(integer);
+            };
+            self.i += 1;
+            let start = self.line();
+            while !self.eat_sym(close) {
+                if self.peek().is_none() {
+                    return Err(format!("line {start}: the reference system does not end with `{close}`"));
+                }
+                self.i += 1;
+            }
+        }
+        Ok(integer)
+    }
+
+    /// The token of a whole number (`ROTATION 2 -> 1`).
+    fn number_token(&mut self) -> Res<()> {
+        match self.peek() {
+            Some(Tok::Num(_)) => {
+                self.i += 1;
+                Ok(())
+            }
+            _ => self.fail("expected a number"),
+        }
+    }
+
+    /// A signed number, `PI` or `LNBASE`: whether it is a whole number written without scaling.
+    fn bound(&mut self) -> Res<bool> {
+        let _ = self.eat_sym("-") || self.eat_sym("+");
+        match self.peek() {
+            Some(Tok::Num(n)) => {
+                let whole = n.bytes().all(|b| b.is_ascii_digit());
+                self.i += 1;
+                Ok(whole)
+            }
+            Some(Tok::Id(k)) if k == "PI" || k == "LNBASE" => {
+                self.i += 1;
+                Ok(false)
+            }
+            _ => self.fail("expected a number"),
+        }
+    }
+
+    /// `( element { , element } [ : FINAL ] )` or `( FINAL )`: the tree, at nesting `depth`.
+    fn enumeration(&mut self, depth: usize) -> Res<Vec<EnumNode>> {
+        if depth >= MAX_NESTING {
+            return self.fail(format!("enumerations nest deeper than {MAX_NESTING} levels"));
+        }
+        self.expect_sym("(")?;
+        let mut nodes = Vec::new();
+        if self.is_kw("FINAL") && matches!(self.peek_at(1), Some(Tok::Sym(")"))) {
+            self.i += 1;
+        } else {
+            loop {
+                if matches!(self.peek(), Some(Tok::Id(k)) if RESERVED.contains(&k.as_str())) {
+                    return self.fail("an enumeration element is a name");
+                }
+                // `a.b` names an element of the base enumeration (manual 2.8.2).
+                let mut name = self.ident()?;
+                while self.eat_sym(".") {
+                    name.push('.');
+                    name.push_str(&self.ident()?);
+                }
+                let children = if self.is_sym("(") { self.enumeration(depth + 1)? } else { Vec::new() };
+                nodes.push(EnumNode { name, children });
+                if !self.eat_sym(",") {
+                    break;
+                }
+            }
+            if self.eat_sym(":") {
+                self.expect_kw("FINAL")?;
+            }
+        }
+        self.expect_sym(")")?;
+        Ok(nodes)
+    }
+}
+
+/// Reads the models of the text of an `.ili` file, which holds one or several.
+pub(crate) fn parse(bytes: &[u8]) -> Result<Vec<Model>> {
+    let text = xml::decode(bytes);
+    let fail = |e: String| Error::InvalidData(format!("INTERLIS model: {e}"));
+    let lexed = lex(&text).map_err(fail)?;
+    let mut parser = Parser { t: lexed.tokens, end: lexed.end, i: 0 };
+    parser.models().map_err(fail)
+}
+
+// ---------------------------------------------------------------------------------------------
+// Catalog: the models of a transfer, with their names resolved
+
+/// How the values of an attribute are stored in a table.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Kind {
+    Text,
+    Integer,
+    Float,
+    Boolean,
+    Date,
+    DateTime,
+    /// A structure or a list: JSON text.
+    Json,
+    /// A geometry: the geometry of the objects, when it is the first of its class.
+    Geometry,
+}
+
+/// A class with the model and topic that define it.
+#[derive(Clone, Copy)]
+pub(crate) struct ClassRef<'a> {
+    pub model: &'a Model,
+    pub topic: Option<&'a Topic>,
+    pub class: &'a Class,
+}
+
+impl ClassRef<'_> {
+    fn same(&self, other: &ClassRef<'_>) -> bool {
+        self.model.name == other.model.name
+            && self.topic.map(|t| &t.name) == other.topic.map(|t| &t.name)
+            && self.class.name == other.class.name
+    }
+}
+
+/// An attribute of a class (its own or inherited) with the scope its type is named in.
+pub(crate) struct Resolved<'a> {
+    pub attribute: &'a Attribute,
+    pub model: &'a Model,
+    pub topic: Option<&'a Topic>,
+}
+
+/// The place names are read from: a model and, inside it, a topic.
+#[derive(Clone, Copy)]
+pub(crate) struct Scope<'a> {
+    pub model: &'a Model,
+    pub topic: Option<&'a Topic>,
+}
+
+/// A name that no model given defines. `missing` lists the models it may come from that were not
+/// given: the type then cannot be read, and the column is text.
+#[derive(Debug, PartialEq)]
+pub(crate) struct Unresolved {
+    pub name: String,
+    pub missing: Vec<String>,
+}
+
+enum Defined<'a> {
+    Domain(Scope<'a>, &'a Domain),
+    Structure(ClassRef<'a>),
+}
+
+/// The models a transfer file is described by.
+#[derive(Default)]
+pub(crate) struct Catalog {
+    pub models: Vec<Model>,
+}
+
+impl Catalog {
+    /// Reads the `.ili` files of the paths, a directory standing for its `.ili` files (in name
+    /// order, so that the result does not depend on the order the system lists them in). A model
+    /// that two files hold is an error unless both say the same.
+    #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+    pub(crate) fn load(paths: &[String]) -> Result<Self> {
+        let mut files = Vec::new();
+        for path in paths {
+            let path = std::path::Path::new(path);
+            if path.is_dir() {
+                let mut found: Vec<_> = std::fs::read_dir(path)?
+                    .filter_map(|e| e.ok().map(|e| e.path()))
+                    .filter(|p| p.is_file() && p.extension().is_some_and(|e| e.eq_ignore_ascii_case("ili")))
+                    .collect();
+                found.sort();
+                files.extend(found);
+            } else {
+                files.push(path.to_path_buf());
+            }
+        }
+        let named = files.iter().map(|f| Ok((f.display().to_string(), std::fs::read(f)?))).collect::<std::io::Result<Vec<_>>>()?;
+        Self::from_files(&named)
+    }
+
+    /// The models of `.ili` files given as (name, bytes), which `IMPORTS` are resolved among.
+    pub(crate) fn from_files(files: &[(String, Vec<u8>)]) -> Result<Self> {
+        let mut catalog = Self::default();
+        let mut sources: Vec<(String, &[u8])> = Vec::new();
+        for (name, bytes) in files {
+            for model in parse(bytes).map_err(|e| Error::InvalidData(format!("{name}: {e}")))? {
+                match catalog.models.iter().position(|m| m.name == model.name) {
+                    // The same model in two files (copies of one file) is kept once.
+                    Some(at) if sources[at].1 == bytes.as_slice() => {}
+                    Some(at) => {
+                        return Err(Error::InvalidData(format!(
+                            "the model {} is in both {} and {name}, which differ",
+                            model.name, sources[at].0
+                        )));
+                    }
+                    None => {
+                        sources.push((name.clone(), bytes));
+                        catalog.models.push(model);
+                    }
+                }
+            }
+        }
+        Ok(catalog)
+    }
+
+    pub(crate) fn model(&self, name: &str) -> Option<&Model> {
+        self.models.iter().find(|m| m.name == name)
+    }
+
+    /// The topic `name` as `from` names it (`Topic` or `Model.Topic`).
+    fn topic<'a>(&'a self, from: &'a Model, name: &str) -> Option<(&'a Model, &'a Topic)> {
+        match name.split('.').collect::<Vec<_>>().as_slice() {
+            [t] => from.topics.iter().find(|x| x.name == *t).map(|x| (from, x)),
+            [m, t] => self.model(m).and_then(|m| m.topics.iter().find(|x| x.name == *t).map(|x| (m, x))),
+            _ => None,
+        }
+    }
+
+    /// The topic and the topics it extends, base last. A cycle ends the walk.
+    fn topic_chain<'a>(&'a self, model: &'a Model, topic: &'a Topic) -> Vec<(&'a Model, &'a Topic)> {
+        let mut chain = vec![(model, topic)];
+        while chain.len() <= MAX_NESTING {
+            let (m, t) = chain[chain.len() - 1];
+            let Some(base) = t.extends.as_deref().and_then(|b| self.topic(m, b)) else { break };
+            if chain.iter().any(|(m2, t2)| m2.name == base.0.name && t2.name == base.1.name) {
+                break;
+            }
+            chain.push(base);
+        }
+        chain
+    }
+
+    /// The class `Model.Topic.Class` of a transfer file: in the topic or, as the topics extend
+    /// one another (manual 2.5.3), in one it extends.
+    pub(crate) fn class(&self, qualified: &str) -> Option<ClassRef<'_>> {
+        let [m, t, c] = qualified.split('.').collect::<Vec<_>>()[..] else { return None };
+        let model = self.model(m)?;
+        let topic = model.topics.iter().find(|x| x.name == t)?;
+        self.topic_chain(model, topic).into_iter().find_map(|(m, t)| {
+            t.classes.iter().find(|x| x.name == c && !x.is_structure).map(|class| ClassRef { model: m, topic: Some(t), class })
+        })
+    }
+
+    /// The association `Model.Topic.Association` of a transfer file.
+    pub(crate) fn association(&self, qualified: &str) -> Option<(&Model, &Topic, &Association)> {
+        let [m, t, a] = qualified.split('.').collect::<Vec<_>>()[..] else { return None };
+        let model = self.model(m)?;
+        let topic = model.topics.iter().find(|x| x.name == t)?;
+        self.topic_chain(model, topic).into_iter().find_map(|(m, t)| t.associations.iter().find(|x| x.name == a).map(|x| (m, t, x)))
+    }
+
+    /// The concrete classes of a topic, those of the topics it extends included, as
+    /// `(topic name, class)`.
+    pub(crate) fn concrete_classes<'a>(&'a self, model: &'a Model, topic: &'a Topic) -> Vec<ClassRef<'a>> {
+        let mut out: Vec<ClassRef<'a>> = Vec::new();
+        for (m, t) in self.topic_chain(model, topic).into_iter().rev() {
+            for class in t.classes.iter().filter(|c| !c.is_structure) {
+                let c = ClassRef { model: m, topic: Some(t), class };
+                match out.iter().position(|o| o.class.name == class.name) {
+                    Some(at) => out[at] = c,
+                    None => out.push(c),
+                }
+            }
+        }
+        out.into_iter().filter(|c| !c.class.is_abstract).collect()
+    }
+
+    /// What `name`, written in `scope`, is: a domain, or a class or structure. The elements of a
+    /// topic, of the topics it extends, of the model and of the models imported `UNQUALIFIED`
+    /// are in scope unqualified; `Topic.X`, `Model.X` and `Model.Topic.X` name the rest.
+    fn lookup<'a>(&'a self, scope: Scope<'a>, name: &str) -> std::result::Result<Defined<'a>, Unresolved> {
+        let in_topic = |m: &'a Model, t: &'a Topic, x: &str| -> Option<Defined<'a>> {
+            self.topic_chain(m, t).into_iter().find_map(|(m, t)| {
+                t.domains.iter().find(|d| d.name == x).map(|d| Defined::Domain(Scope { model: m, topic: Some(t) }, d)).or_else(|| {
+                    t.classes.iter().find(|c| c.name == x).map(|class| Defined::Structure(ClassRef { model: m, topic: Some(t), class }))
+                })
+            })
+        };
+        let in_model = |m: &'a Model, x: &str| -> Option<Defined<'a>> {
+            m.domains.iter().find(|d| d.name == x).map(|d| Defined::Domain(Scope { model: m, topic: None }, d)).or_else(|| {
+                m.classes.iter().find(|c| c.name == x).map(|class| Defined::Structure(ClassRef { model: m, topic: None, class }))
+            })
+        };
+        let parts: Vec<&str> = name.split('.').collect();
+        let found = match parts.as_slice() {
+            [x] => scope.topic.and_then(|t| in_topic(scope.model, t, x)).or_else(|| in_model(scope.model, x)).or_else(|| {
+                scope.model.imports.iter().filter(|i| i.unqualified).find_map(|i| self.model(&i.model).and_then(|m| in_model(m, x)))
+            }),
+            [a, x] => scope
+                .model
+                .topics
+                .iter()
+                .find(|t| t.name == *a)
+                .and_then(|t| in_topic(scope.model, t, x))
+                .or_else(|| self.model(a).and_then(|m| in_model(m, x)))
+                .or_else(|| {
+                    scope.model.imports.iter().filter(|i| i.unqualified).find_map(|i| {
+                        let m = self.model(&i.model)?;
+                        in_topic(m, m.topics.iter().find(|t| t.name == *a)?, x)
+                    })
+                }),
+            [m, t, x] => self.model(m).and_then(|m| in_topic(m, m.topics.iter().find(|tt| tt.name == *t)?, x)),
+            _ => None,
+        };
+        found.ok_or_else(|| {
+            // What a model that was not given might have defined.
+            let mut missing = match parts.as_slice() {
+                [m, ..] if parts.len() > 1 && self.model(m).is_none() && scope.model.imports.iter().any(|i| i.model == *m) => {
+                    vec![(*m).to_string()]
+                }
+                [_] => scope
+                    .model
+                    .imports
+                    .iter()
+                    .filter(|i| i.unqualified && i.model != "INTERLIS" && self.model(&i.model).is_none())
+                    .map(|i| i.model.clone())
+                    .collect(),
+                _ => Vec::new(),
+            };
+            missing.sort();
+            Unresolved { name: name.to_string(), missing }
+        })
+    }
+
+    /// The class and its base classes, the class first. `EXTENDED` takes the class of the same
+    /// name in the base topic as its base. An inheritance cycle is an error.
+    pub(crate) fn chain<'a>(&'a self, class: ClassRef<'a>) -> Result<Vec<ClassRef<'a>>> {
+        let mut chain = vec![class];
+        loop {
+            let last = chain[chain.len() - 1];
+            let scope = Scope { model: last.model, topic: last.topic };
+            let base = match (&last.class.extends, last.class.extended, last.topic) {
+                (Some(base), _, _) => match self.lookup(scope, base) {
+                    Ok(Defined::Structure(c)) => Some(c),
+                    Ok(Defined::Domain(..)) => None,
+                    // A base class in a model that was not given: its attributes are not known.
+                    Err(_) => None,
+                },
+                (None, true, Some(topic)) => self.topic_chain(last.model, topic).into_iter().skip(1).find_map(|(m, t)| {
+                    t.classes.iter().find(|c| c.name == last.class.name).map(|class| ClassRef { model: m, topic: Some(t), class })
+                }),
+                _ => None,
+            };
+            let Some(base) = base else { return Ok(chain) };
+            if chain.iter().any(|c| c.same(&base)) || chain.len() > MAX_NESTING {
+                return Err(Error::InvalidData(format!("INTERLIS model: the class {} extends itself", class.class.name)));
+            }
+            chain.push(base);
+        }
+    }
+
+    /// Whether the base class of `class` is in a model that was not given, which models.
+    pub(crate) fn missing_bases(&self, class: ClassRef<'_>) -> Vec<String> {
+        let mut out = Vec::new();
+        let mut last = class;
+        for _ in 0..=MAX_NESTING {
+            let scope = Scope { model: last.model, topic: last.topic };
+            match last.class.extends.as_deref().map(|b| self.lookup(scope, b)) {
+                Some(Ok(Defined::Structure(c))) => last = c,
+                Some(Err(e)) => {
+                    out.extend(e.missing);
+                    break;
+                }
+                _ => break,
+            }
+        }
+        out
+    }
+
+    /// The attributes of a class, those of its base classes first. An attribute written again
+    /// takes the place of the one it redefines.
+    pub(crate) fn attributes<'a>(&'a self, class: ClassRef<'a>) -> Result<Vec<Resolved<'a>>> {
+        let mut out: Vec<Resolved<'a>> = Vec::new();
+        for c in self.chain(class)?.iter().rev() {
+            for attribute in &c.class.attributes {
+                let resolved = Resolved { attribute, model: c.model, topic: c.topic };
+                match out.iter().position(|r| r.attribute.name == attribute.name) {
+                    Some(at) => out[at] = resolved,
+                    None => out.push(resolved),
+                }
+            }
+        }
+        Ok(out)
+    }
+
+    /// The references a class holds for the associations embedded in it (manual 3.3.9): the
+    /// association has two roles and no identifiers of its own, and not both admit several
+    /// objects. With one that admits several, the target class of that role holds a reference
+    /// named by the other role; with none, the target of the second role holds one named by the
+    /// first, unless that class is in another topic than the association (then the first role's
+    /// target holds it, if it is not).
+    pub(crate) fn embedded_roles(&self, class: ClassRef<'_>) -> Result<Vec<String>> {
+        let chain = self.chain(class)?;
+        // The associations of the topics of the class and of its base classes.
+        let mut topics: Vec<(&Model, &Topic)> = Vec::new();
+        for c in &chain {
+            if let Some(t) = c.topic {
+                for scoped in self.topic_chain(c.model, t) {
+                    if !topics.iter().any(|(m, t)| m.name == scoped.0.name && t.name == scoped.1.name) {
+                        topics.push(scoped);
+                    }
+                }
+            }
+        }
+        let mut out: Vec<String> = Vec::new();
+        for (model, topic) in topics {
+            let scope = Scope { model, topic: Some(topic) };
+            // The classes a role points to, resolved where the association is defined.
+            let classes = |role: &Role| -> Vec<ClassRef<'_>> {
+                role.targets
+                    .iter()
+                    .filter_map(|t| match self.lookup(scope, t) {
+                        Ok(Defined::Structure(c)) => Some(c),
+                        _ => None,
+                    })
+                    .collect()
+            };
+            let same_topic = |c: &ClassRef<'_>| c.model.name == model.name && c.topic.is_some_and(|t| t.name == topic.name);
+            for association in &topic.associations {
+                let [first, second] = association.roles.as_slice() else { continue };
+                if association.has_oid {
+                    continue;
+                }
+                let (a, b) = (classes(first), classes(second));
+                let (many_first, many_second) = (first.max.is_none_or(|m| m > 1), second.max.is_none_or(|m| m > 1));
+                // The role whose target holds the reference, and the role that names it.
+                let embedding = match (many_first, many_second) {
+                    (true, true) => None,
+                    (true, false) => Some((&a, second)),
+                    (false, true) => Some((&b, first)),
+                    (false, false) if b.iter().all(same_topic) || !a.iter().all(same_topic) => Some((&b, first)),
+                    (false, false) => Some((&a, second)),
+                };
+                if let Some((targets, name)) = embedding
+                    && targets.iter().all(same_topic)
+                    && targets.iter().any(|t| chain.iter().any(|c| c.same(t)))
+                    && !out.contains(&name.name)
+                {
+                    out.push(name.name.clone());
+                }
+            }
+        }
+        Ok(out)
+    }
+
+    /// How the values of an attribute of type `ty`, named in `scope`, are stored. A name that no
+    /// model given defines is [`Unresolved`].
+    pub(crate) fn kind(&self, scope: Scope<'_>, ty: &Type) -> std::result::Result<Kind, Unresolved> {
+        if self.is_geometry(scope, ty, 0)? {
+            return Ok(Kind::Geometry);
+        }
+        self.kind_at(scope, ty, 0)
+    }
+
+    fn kind_at(&self, scope: Scope<'_>, ty: &Type, depth: usize) -> std::result::Result<Kind, Unresolved> {
+        Ok(match ty {
+            Type::Boolean => Kind::Boolean,
+            Type::Numeric { integer: true } => Kind::Integer,
+            Type::Numeric { integer: false } => Kind::Float,
+            Type::Geometry => Kind::Geometry,
+            Type::Collection(_) | Type::AnyStructure => Kind::Json,
+            Type::Text | Type::Enumeration(_) | Type::Reference => Kind::Text,
+            Type::Named(name) => match self.named(scope, name, depth)? {
+                Named::Domain(scope, ty) => match ty {
+                    Some(ty) => self.kind_at(scope, ty, depth + 1)?,
+                    None => Kind::Text,
+                },
+                Named::Structure => Kind::Json,
+                Named::Builtin(kind) => kind,
+            },
+        })
+    }
+
+    /// What a name in a type is, with a domain taken to the type it ends in.
+    fn named<'a>(&'a self, scope: Scope<'a>, name: &str, depth: usize) -> std::result::Result<Named<'a>, Unresolved> {
+        if let Some(kind) = builtin(name, scope.model) {
+            return Ok(Named::Builtin(kind));
+        }
+        match self.lookup(scope, name)? {
+            Defined::Structure(_) => Ok(Named::Structure),
+            Defined::Domain(mut at, mut domain) => {
+                // A domain without a type of its own (`= MANDATORY;`) has that of its base.
+                for _ in 0..=MAX_NESTING {
+                    if let Some(ty) = &domain.ty {
+                        return Ok(Named::Domain(at, Some(ty)));
+                    }
+                    let Some(base) = &domain.extends else { return Ok(Named::Domain(at, None)) };
+                    match self.lookup(at, base)? {
+                        Defined::Domain(s, d) => (at, domain) = (s, d),
+                        Defined::Structure(_) => return Ok(Named::Structure),
+                    }
+                }
+                let _ = depth;
+                Err(Unresolved { name: format!("{name} (it extends itself)"), missing: Vec::new() })
+            }
+        }
+    }
+
+    /// Whether a type holds geometry: a geometry type, a domain of one, or a structure whose
+    /// attributes all are (and a list of them), as the models of the cadastre wrap them.
+    fn is_geometry(&self, scope: Scope<'_>, ty: &Type, depth: usize) -> std::result::Result<bool, Unresolved> {
+        if depth > MAX_NESTING {
+            return Ok(false);
+        }
+        match ty {
+            Type::Geometry => Ok(true),
+            Type::Collection(of) => self.is_geometry(scope, of, depth + 1),
+            Type::Named(name) => {
+                if builtin(name, scope.model).is_some() {
+                    return Ok(false);
+                }
+                match self.lookup(scope, name)? {
+                    Defined::Domain(..) => match self.named(scope, name, depth)? {
+                        Named::Domain(at, Some(ty)) => self.is_geometry(at, ty, depth + 1),
+                        _ => Ok(false),
+                    },
+                    Defined::Structure(class) => {
+                        let attributes = match self.attributes(class) {
+                            Ok(a) => a,
+                            Err(_) => return Ok(false),
+                        };
+                        if attributes.is_empty() {
+                            return Ok(false);
+                        }
+                        for r in attributes {
+                            let at = Scope { model: r.model, topic: r.topic };
+                            if !self.is_geometry(at, &r.attribute.ty, depth + 1)? {
+                                return Ok(false);
+                            }
+                        }
+                        Ok(true)
+                    }
+                }
+            }
+            _ => Ok(false),
+        }
+    }
+
+    /// The values of an enumeration domain: its leaves, as the dotted paths a transfer file
+    /// writes (manual 2.8.2). An extension replaces the leaves it refines and adds what it
+    /// names; what it leaves alone stays.
+    #[cfg(test)]
+    pub(crate) fn enumeration_values(&self, scope: Scope<'_>, domain: &Domain) -> Vec<String> {
+        /// The sub-enumeration of the element a path names, which is made if it is new.
+        fn at<'a>(level: &'a mut Vec<EnumNode>, path: &[&str]) -> &'a mut Vec<EnumNode> {
+            let Some((first, rest)) = path.split_first() else { return level };
+            let at = match level.iter().position(|n| n.name == *first) {
+                Some(at) => at,
+                None => {
+                    level.push(EnumNode { name: (*first).to_string(), children: Vec::new() });
+                    level.len() - 1
+                }
+            };
+            at_children(&mut level[at], rest)
+        }
+        fn at_children<'a>(node: &'a mut EnumNode, rest: &[&str]) -> &'a mut Vec<EnumNode> {
+            at(&mut node.children, rest)
+        }
+        fn merge(into: &mut Vec<EnumNode>, with: &[EnumNode]) {
+            for node in with {
+                let path: Vec<&str> = node.name.split('.').collect();
+                merge(at(into, &path), &node.children);
+            }
+        }
+        fn leaves(nodes: &[EnumNode], prefix: &str, out: &mut Vec<String>) {
+            for n in nodes {
+                let path = if prefix.is_empty() { n.name.clone() } else { format!("{prefix}.{}", n.name) };
+                if n.children.is_empty() {
+                    out.push(path);
+                } else {
+                    leaves(&n.children, &path, out);
+                }
+            }
+        }
+        let mut chain = vec![domain];
+        let mut at = scope;
+        while let Some(base) = chain[chain.len() - 1].extends.as_deref() {
+            let Ok(Defined::Domain(s, d)) = self.lookup(at, base) else { break };
+            if chain.len() > MAX_NESTING {
+                break;
+            }
+            (at, chain) = (s, [chain, vec![d]].concat());
+        }
+        let mut tree = Vec::new();
+        for d in chain.iter().rev() {
+            if let Some(Type::Enumeration(nodes)) = &d.ty {
+                merge(&mut tree, nodes);
+            }
+        }
+        let mut out = Vec::new();
+        leaves(&tree, "", &mut out);
+        out
+    }
+}
+
+enum Named<'a> {
+    Domain(Scope<'a>, Option<&'a Type>),
+    Structure,
+    Builtin(Kind),
+}
+
+/// The domains of the predefined model `INTERLIS` (manual appendix A) that data uses, by their
+/// qualified name, or unqualified when the model imports `INTERLIS` unqualified.
+fn builtin(name: &str, model: &Model) -> Option<Kind> {
+    let (qualified, short) = match name.strip_prefix("INTERLIS.") {
+        Some(short) => (true, short),
+        None => (false, name),
+    };
+    if !qualified && !model.imports.iter().any(|i| i.unqualified && i.model == "INTERLIS") {
+        return None;
+    }
+    Some(match short {
+        "XMLDate" => Kind::Date,
+        "XMLDateTime" => Kind::DateTime,
+        "BOOLEAN" => Kind::Boolean,
+        "XMLTime" | "UUIDOID" | "ANYOID" | "STANDARDOID" | "I32OID" | "HALIGNMENT" | "VALIGNMENT" | "URI" | "NAME" => Kind::Text,
+        _ => return None,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A model `M` with `body`.
+    fn model(body: &str) -> String {
+        format!("INTERLIS 2.3;\nMODEL M (en) AT \"u\" VERSION \"1\" =\n{body}\nEND M.\n")
+    }
+
+    fn one(body: &str) -> Model {
+        let mut models = parse(model(body).as_bytes()).unwrap_or_else(|e| panic!("{e}"));
+        assert_eq!(models.len(), 1);
+        models.remove(0)
+    }
+
+    fn catalog(body: &str) -> Catalog {
+        Catalog { models: vec![one(body)] }
+    }
+
+    fn error(text: &str) -> String {
+        parse(text.as_bytes()).unwrap_err().to_string()
+    }
+
+    fn scope(catalog: &Catalog) -> Scope<'_> {
+        Scope { model: &catalog.models[0], topic: None }
+    }
+
+    fn kind_of(c: &Catalog, topic: &str, class: &str, attribute: &str) -> Kind {
+        let model = &c.models[0];
+        let topic = model.topics.iter().find(|t| t.name == topic).unwrap();
+        let class = c.class(&format!("M.{}.{class}", topic.name)).unwrap();
+        let r = c.attributes(class).unwrap().into_iter().find(|r| r.attribute.name == attribute).unwrap();
+        c.kind(Scope { model: r.model, topic: r.topic }, &r.attribute.ty).unwrap()
+    }
+
+    fn domain_kind(body: &str) -> Kind {
+        let c = catalog(&format!("{body}\nTOPIC T = CLASS C = A : D; END C; END T;"));
+        kind_of(&c, "T", "C", "A")
+    }
+
+    const SMALL: &str = "TOPIC T = CLASS C = N : TEXT*10; END C; END T;";
+
+    // --- the file and the lexer ------------------------------------------------------------
+
+    #[test]
+    fn ili_models_from_the_manual_give_their_topics_classes_and_attributes() {
+        let m = one(r#"IMPORTS A, UNQUALIFIED B;
+            DOMAIN Tipo = (a, b (b1, b2), c);
+            STRUCTURE S = X : TEXT; END S;
+            TOPIC T (ABSTRACT) =
+              OID AS INTERLIS.UUIDOID;
+              CLASS Base (ABSTRACT) = Id : MANDATORY TEXT*10; END Base;
+              CLASS Predio EXTENDS Base = Numero : 1 .. 9999; Id (EXTENDED) : MANDATORY TEXT*20; END Predio;
+            END T;"#);
+        assert_eq!(m.imports.iter().map(|i| (i.model.as_str(), i.unqualified)).collect::<Vec<_>>(), [("A", false), ("B", true)]);
+        assert_eq!((m.domains.len(), m.classes.len(), m.topics.len()), (1, 1, 1));
+        assert!(m.topics[0].is_abstract && m.topics[0].classes[0].is_abstract);
+        let c = Catalog { models: vec![m] };
+        let class = c.class("M.T.Predio").unwrap();
+        let attributes: Vec<_> = c.attributes(class).unwrap().iter().map(|r| (r.attribute.name.clone(), r.attribute.mandatory)).collect();
+        assert_eq!(attributes, [("Id".to_string(), true), ("Numero".to_string(), false)], "the base first, a redefinition in place");
+    }
+
+    #[test]
+    fn ili_strings_decode_the_escapes_of_the_manual() {
+        let lexed = lex(r#""aé\"\\" "😀""#).unwrap();
+        let strings: Vec<_> = lexed.tokens.iter().map(|t| t.0.clone()).collect();
+        assert_eq!(strings, [Tok::Str("a\u{e9}\"\\".into()), Tok::Str("\u{1f600}".into())]);
+        for bad in [r#""\x""#, r#""\u12""#, r#""\ud83d""#, r#""\udc00""#] {
+            assert!(lex(bad).is_err(), "{bad}");
+        }
+    }
+
+    #[test]
+    fn ili_a_string_a_comment_or_an_explanation_that_does_not_end_is_an_error_with_its_line() {
+        assert!(lex("a\n\"abc\nd\"").unwrap_err().starts_with("line 2:"), "a string ends on its line");
+        assert!(lex("a\nb\n/* never closed").unwrap_err().starts_with("line 3:"));
+        assert!(lex("a\n// never closed").unwrap_err().starts_with("line 2:"));
+        assert!(lex("a /* closed */ b // closed // c !! line\n d").is_ok());
+        // A comment does not nest (manual 2.2.8.2): the first `*/` ends it.
+        assert_eq!(lex("/* a /* b */ c").unwrap().tokens.len(), 1);
+    }
+
+    #[test]
+    fn ili_explanations_are_comments_and_what_is_not_the_language_is_an_error() {
+        let ok = model("TOPIC T = CLASS C = N : TEXT*10; END C; END T;").replace("VERSION \"1\"", "VERSION \"1\" // an explanation //");
+        assert!(parse(ok.as_bytes()).is_ok());
+        for text in [
+            "INTERLIS 2.3;\nMODEL M AT \"u\" VERSION \"1\" =\n`\nEND M.",
+            "INTERLIS 2.3;\nMODEL M AT \"u\" VERSION \"1\" =\n\u{f1}\nEND M.",
+        ] {
+            let e = error(text);
+            assert!(e.contains("line 3") && e.contains("not part of the language"), "{e}");
+        }
+        // The header is checked: 2.3 only.
+        assert!(error("INTERLIS 2.4;\nMODEL M AT \"u\" VERSION \"1\" = END M.").contains("only INTERLIS 2.3"));
+        assert!(error("MODEL M AT \"u\" VERSION \"1\" = END M.").contains("expected `INTERLIS`"));
+        assert!(error("INTERLIS 2.3;\nMODEL M AT \"u\" VERSION \"1\" = END N.").contains("expected `END M.`"));
+    }
+
+    #[test]
+    fn ili_names_are_ascii_start_with_a_letter_and_have_at_most_256_characters() {
+        assert!(parse(model("TOPIC T = CLASS C = N : TEXT; END C; END T;").as_bytes()).is_ok());
+        for bad in ["_Initial", "\u{d1}and\u{fa}"] {
+            let text = model(&format!("TOPIC T = CLASS C = {bad} : TEXT; END C; END T;"));
+            assert!(parse(text.as_bytes()).is_err(), "{bad}");
+        }
+        let long = "a".repeat(257);
+        assert!(error(&model(&format!("TOPIC T = CLASS {long} = END {long}; END T;"))).contains("longer than 256"));
+        let ok = "a".repeat(256);
+        assert!(parse(model(&format!("TOPIC T = CLASS {ok} = END {ok}; END T;")).as_bytes()).is_ok());
+    }
+
+    #[test]
+    fn ili_a_file_that_is_not_utf8_is_read_as_latin_1_and_a_cut_model_is_an_error_with_its_line() {
+        let mut text = model(SMALL).replace("TOPIC", "/* l\u{ed}mites */ TOPIC").into_bytes();
+        let at = text.windows(2).position(|w| w == [0xc3, 0xad]).unwrap();
+        text.splice(at..at + 2, [0xed]);
+        assert!(parse(&text).is_ok(), "an accent in a comment, in Latin-1");
+        let whole = model(SMALL);
+        for cut in [whole.len() - 8, whole.find("CLASS").unwrap() + 12, whole.find("TOPIC").unwrap()] {
+            assert!(parse(&whole.as_bytes()[..cut]).is_err(), "cut at {cut}");
+        }
+        assert!(error(&whole[..whole.len() - 8]).contains("line"), "{}", error(&whole[..whole.len() - 8]));
+    }
+
+    // --- the rows of the audit (contract 27, section 3) ------------------------------------
+
+    #[test]
+    fn ili_row_1_an_enumeration_that_extends_keeps_the_values_of_its_base() {
+        let c = catalog(
+            "DOMAIN Base = (X, Y, a (a1, a2));\n\
+             DOMAIN Ext EXTENDS Base = (Secuencial, Sin_Informacion, a (a3));\n\
+             DOMAIN Deeper EXTENDS Ext = (X (X1, X2));",
+        );
+        let m = &c.models[0];
+        let values = |name: &str| c.enumeration_values(scope(&c), m.domains.iter().find(|d| d.name == name).unwrap());
+        assert_eq!(values("Base"), ["X", "Y", "a.a1", "a.a2"]);
+        assert_eq!(values("Ext"), ["X", "Y", "a.a1", "a.a2", "a.a3", "Secuencial", "Sin_Informacion"]);
+        assert_eq!(
+            values("Deeper"),
+            ["X.X1", "X.X2", "Y", "a.a1", "a.a2", "a.a3", "Secuencial", "Sin_Informacion"],
+            "a leaf refined becomes a node"
+        );
+    }
+
+    fn roles(body: &str) -> Vec<Role> {
+        one(&format!("TOPIC T = CLASS A = END A; CLASS B = END B; ASSOCIATION {body} END X; END T;")).topics[0].associations[0]
+            .roles
+            .clone()
+    }
+
+    #[test]
+    fn ili_row_2_a_star_cardinality_is_zero_to_many() {
+        let r = roles("X = a -- {*} A; b -- {0..*} B; c -- {1..*} A; d -- {2} B; e -- {0..1} A; f -- {3..5} B;");
+        assert_eq!(r.iter().map(|r| r.max).collect::<Vec<_>>(), [None, None, None, Some(2), Some(1), Some(5)]);
+    }
+
+    #[test]
+    fn ili_row_3_a_role_without_cardinality_is_zero_to_many_and_a_composition_zero_to_one() {
+        let r = roles("X = a -- A; b -<> B; c -<#> A; d -<#> {1} B;");
+        assert_eq!(r.iter().map(|r| r.max).collect::<Vec<_>>(), [None, None, Some(1), Some(1)]);
+    }
+
+    #[test]
+    fn ili_row_4_a_role_with_alternatives_or_restriction_keeps_every_class() {
+        let r = roles("X = a -- A OR B; b -- ANYCLASS RESTRICTION (A; B); c (EXTENDED) -- B RESTRICTION (A) OR B;");
+        assert_eq!(r[0].targets, ["A", "B"]);
+        assert_eq!(r[1].targets, ["A", "B"]);
+        assert_eq!(r[2].targets, ["A", "B"]);
+    }
+
+    #[test]
+    fn ili_row_5_a_mandatory_text_domain_is_text() {
+        let m = one("DOMAIN X = MANDATORY TEXT*10; DOMAIN Y EXTENDS X = MANDATORY;");
+        assert_eq!(m.domains[0].ty, Some(Type::Text));
+        assert_eq!(m.domains[1].ty, None, "the type of its base");
+        assert_eq!(domain_kind("DOMAIN D = MANDATORY TEXT*10;"), Kind::Text);
+        assert_eq!(domain_kind("DOMAIN B = 1 .. 9; DOMAIN D EXTENDS B = MANDATORY;"), Kind::Integer);
+    }
+
+    #[test]
+    fn ili_row_6_final_in_an_enumeration_is_not_an_element() {
+        let c = catalog("DOMAIN A = (a, b : FINAL); DOMAIN B = (a (FINAL), b); DOMAIN C = (a (x, y : FINAL), b); DOMAIN D = (FINAL);");
+        let values = |name: &str| c.enumeration_values(scope(&c), c.models[0].domains.iter().find(|d| d.name == name).unwrap());
+        assert_eq!(values("A"), ["a", "b"]);
+        assert_eq!(values("B"), ["a", "b"]);
+        assert_eq!(values("C"), ["a.x", "a.y", "b"]);
+        assert!(values("D").is_empty());
+        assert!(error(&model("DOMAIN A = (a, OTHERS);")).contains("an enumeration element is a name"));
+    }
+
+    #[test]
+    fn ili_row_7_numbers_with_scaling_are_one_token() {
+        let tokens = |s: &str| lex(s).unwrap().tokens.into_iter().map(|t| t.0).collect::<Vec<_>>();
+        assert_eq!(
+            tokens("1E2 0.1e7 -0.123e-2 0.987E+10"),
+            [Tok::Num("1E2".into()), Tok::Num("0.1e7".into()), Tok::Sym("-"), Tok::Num("0.123e-2".into()), Tok::Num("0.987E+10".into())]
+        );
+        assert_eq!(tokens("1..2"), [Tok::Num("1".into()), Tok::Sym(".."), Tok::Num("2".into())]);
+        assert_eq!(domain_kind("DOMAIN D = 0 .. 1E2;"), Kind::Float, "written with scaling");
+        assert_eq!(domain_kind("DOMAIN D = 0.1e1 .. 0.9e1;"), Kind::Float);
+        assert_eq!(domain_kind("DOMAIN D = 0 .. 100;"), Kind::Integer);
+    }
+
+    #[test]
+    fn ili_row_8_9_10_strings_comments_and_explanations_are_in_their_own_tests() {
+        // Rows 8, 9 and 10 are `ili_strings_decode_the_escapes_of_the_manual`,
+        // `ili_a_string_a_comment_or_an_explanation_that_does_not_end_is_an_error_with_its_line`
+        // and `ili_explanations_are_comments_and_what_is_not_the_language_is_an_error`.
+        assert!(lex("\"\u{e9}\" // \u{e9} //").is_ok());
+    }
+
+    #[test]
+    fn ili_row_11_constraints_with_enumeration_constants_are_skipped_whole() {
+        let m = one("TOPIC T = CLASS C = A : (a, b); MANDATORY CONSTRAINT A = #a OR A = #b; N : TEXT; END C; END T;");
+        assert_eq!(m.topics[0].classes[0].attributes.iter().map(|a| a.name.as_str()).collect::<Vec<_>>(), ["A", "N"]);
+    }
+
+    #[test]
+    fn ili_row_12_uniqueness_constraints_of_every_form_are_skipped_whole() {
+        let m = one("TOPIC T = STRUCTURE S = Z : TEXT; END S; CLASS C = A : TEXT; B : BAG OF S; UNIQUE A, B; UNIQUE WHERE A > 1 : A; \
+             UNIQUE (LOCAL) B : Z; UNIQUE a->b; EXISTENCE CONSTRAINT A REQUIRED IN C : A OR C : B; SET CONSTRAINT WHERE A == 1 : A < 2; \
+             CONSTRAINT <= 95 % A == 1; N : TEXT; END C; END T;");
+        assert_eq!(m.topics[0].classes[1].attributes.iter().map(|a| a.name.as_str()).collect::<Vec<_>>(), ["A", "B", "N"]);
+    }
+
+    #[test]
+    fn ili_row_13_oid_and_parameters_of_a_class_are_not_attributes() {
+        let m = one("TOPIC T = CLASS C = OID AS INTERLIS.UUIDOID; A : TEXT; PARAMETER P : TEXT; Q : 1 .. 2; END C; \
+             CLASS D = NO OID; B : TEXT; END D; END T;");
+        assert_eq!(m.topics[0].classes[0].attributes.iter().map(|a| a.name.as_str()).collect::<Vec<_>>(), ["A"]);
+        assert_eq!(m.topics[0].classes[1].attributes.len(), 1);
+    }
+
+    #[test]
+    fn ili_row_14_a_numeric_type_is_whole_only_when_both_bounds_are() {
+        assert_eq!(domain_kind("DOMAIN D = 0 .. 99.99;"), Kind::Float);
+        assert_eq!(domain_kind("DOMAIN D = 0.00 .. 99;"), Kind::Float);
+        assert_eq!(domain_kind("DOMAIN D = -5 .. 99;"), Kind::Integer);
+        assert_eq!(domain_kind("DOMAIN D = 0 .. 99 CIRCULAR [m];"), Kind::Integer);
+        assert_eq!(domain_kind("DOMAIN D = 0.0 .. 9.9 [INTERLIS.m] {RS[1]};"), Kind::Float);
+    }
+
+    #[test]
+    fn ili_row_15_numeric_alignments_enumval_and_pi_are_read_as_what_they_are() {
+        assert_eq!(domain_kind("DOMAIN D = NUMERIC;"), Kind::Float);
+        assert_eq!(domain_kind("DOMAIN D = HALIGNMENT;"), Kind::Text);
+        assert_eq!(domain_kind("DOMAIN D = VALIGNMENT;"), Kind::Text);
+        assert_eq!(domain_kind("DOMAIN D = -PI .. PI;"), Kind::Float);
+        assert_eq!(domain_kind("DOMAIN D = 0 .. LNBASE;"), Kind::Float);
+        assert!(parse(model("FUNCTION F (E : ENUMVAL; T : ENUMTREEVAL) : TEXT;").as_bytes()).is_ok());
+    }
+
+    #[test]
+    fn ili_row_16_nesting_is_bounded_with_an_error_that_names_the_line() {
+        let deep = format!("{}a{}", "a(".repeat(10_000), ")".repeat(10_000));
+        let e = error(&model(&format!("DOMAIN D = ({deep});")));
+        assert!(e.contains("line 3") && e.contains("deeper than 32"), "{e}");
+        assert!(parse(model(&format!("DOMAIN D = ({}a{});", "a(".repeat(30), ")".repeat(30))).as_bytes()).is_ok());
+        let bag = model(&format!("TOPIC T = CLASS C = A : {}S; END C; END T;", "BAG OF ".repeat(10_000)));
+        assert!(error(&bag).contains("a BAG or LIST holds a structure"));
+        // Inheritance and domains that refer to themselves are errors, not loops.
+        let c = catalog(
+            "DOMAIN A EXTENDS B = MANDATORY; DOMAIN B EXTENDS A = MANDATORY; TOPIC T = CLASS C EXTENDS C = END C; CLASS D = X : A; END D; END T;",
+        );
+        assert!(c.chain(c.class("M.T.C").unwrap()).is_err());
+        assert!(c.kind(Scope { model: &c.models[0], topic: c.models[0].topics.first() }, &Type::Named("A".into())).is_err());
+    }
+
+    #[test]
+    fn ili_row_17_valid_models_are_not_refused() {
+        let m = one("IMPORTS A, UNQUALIFIED B;\n\
+             UNIT Meter [m] = 1 [INTERLIS.m]; Foot [ft] = 0.3048 [m];\n\
+             FUNCTION F (X : TEXT) : TEXT;\n\
+             LINE FORM Spiral : S;\n\
+             PARAMETER Scale : 1 .. 9;\n\
+             SIGN BASKET Signs ~ A.Topic OBJECTS OF Sign : s1, s2;\n\
+             DOMAIN D = 1 .. 9;\n\
+             TOPIC T =\n\
+               BASKET OID AS INTERLIS.UUIDOID; OID AS INTERLIS.UUIDOID; DEPENDS ON A.U, V;\n\
+               UNIT Inch [in] = 0.0254 [m];\n\
+               CLASS K = N : TEXT; END K;\n\
+               CLASS L = END L;\n\
+               ASSOCIATION = k -- {0..1} K; l -- {0..*} L; END;\n\
+               CONSTRAINTS OF K = MANDATORY CONSTRAINT N == \"a;b\"; END;\n\
+               VIEW V = PROJECTION OF K; ALL OF K; N : TEXT; MANDATORY CONSTRAINT N == \"x\"; END V;\n\
+               GRAPHIC G BASED ON V = Rule : Sign (x := 1); END G;\n\
+             END T;");
+        assert_eq!(m.topics[0].associations[0].name, "kl", "named by its roles (manual 2.7.1)");
+        assert_eq!(m.topics[0].classes.len(), 2);
+        let multiple = format!(
+            "{}\nMODEL N AT \"u\" VERSION \"2\" = END N.\n",
+            model("").trim_end().trim_end_matches("END M.").to_string() + "END M."
+        );
+        assert_eq!(parse(multiple.as_bytes()).unwrap().len(), 2, "several models in a file");
+        assert!(error(&model("UNIT A [a] = 1")).contains("does not end"), "a unit that does not end");
+    }
+
+    #[test]
+    fn ili_row_18_text_types_are_text() {
+        let c = catalog(
+            "TOPIC T = CLASS C = A : NAME; B : URI; C : MTEXT*100; D : TEXT; E : OID ANY; F : BLACKBOX XML; G : CLASS RESTRICTION (C); END C; END T;",
+        );
+        for a in ["A", "B", "C", "D", "E", "F", "G"] {
+            assert_eq!(kind_of(&c, "T", "C", a), Kind::Text, "{a}");
+        }
+    }
+
+    #[test]
+    fn ili_row_19_is_covered_by_the_names_test() {
+        // Row 19 is `ili_names_are_ascii_start_with_a_letter_and_have_at_most_256_characters`.
+        assert!(lex("Name_1 a2").is_ok());
+    }
+
+    // --- what the audit found right, and what typing needs ----------------------------------
+
+    #[test]
+    fn ili_types_follow_the_manual_and_not_the_names_or_annotations() {
+        let c = catalog(
+            "DOMAIN Pt = COORD 0.0 .. 9.0 [INTERLIS.m], 0.0 .. 9.0 [INTERLIS.m], ROTATION 2 -> 1;\n\
+             DOMAIN Ln = DIRECTED POLYLINE WITH (ARCS, STRAIGHTS) VERTEX Pt WITHOUT OVERLAPS > 0.001;\n\
+             DOMAIN Su = SURFACE WITH (STRAIGHTS) VERTEX Pt WITHOUT OVERLAPS > 0.001 LINE ATTRIBUTES La;\n\
+             STRUCTURE La = Q : TEXT; END La;\n\
+             !!@ ili2db.mapping=MultiSurface\n\
+             STRUCTURE Mapped = N : TEXT; END Mapped;\n\
+             STRUCTURE GM_Fake = N : TEXT; END GM_Fake;\n\
+             STRUCTURE SurfaceValue = Value : MANDATORY Su; END SurfaceValue;\n\
+             STRUCTURE MultiSurface = Geometry : LIST {1..*} OF SurfaceValue; END MultiSurface;\n\
+             STRUCTURE Empty = END Empty;\n\
+             STRUCTURE Mixed = Value : Su; Other : TEXT; END Mixed;\n\
+             TOPIC T =\n\
+               CLASS C = P : Pt; L : Ln; S : Su; M : MultiSurface; X : Mapped; Y : GM_Fake; Z : Empty; W : Mixed; B : BAG {0..*} OF Mapped; \
+                         R : REFERENCE TO (EXTERNAL) C; Any : ANYSTRUCTURE; D : INTERLIS.XMLDate; END C;\n\
+             END T;",
+        );
+        let kinds: Vec<_> = ["P", "L", "S", "M", "X", "Y", "Z", "W", "B", "R", "Any"].iter().map(|a| kind_of(&c, "T", "C", a)).collect();
+        use Kind::{Geometry as G, Json as J, Text as T};
+        assert_eq!(kinds, [G, G, G, G, J, J, J, J, J, T, J]);
+        assert_eq!(kind_of(&c, "T", "C", "D"), Kind::Date);
+    }
+
+    #[test]
+    fn ili_a_name_no_model_defines_is_unresolved_and_names_the_models_that_may_hold_it() {
+        let c = catalog("IMPORTS Other, UNQUALIFIED More; TOPIC T = CLASS C = A : Missing; B : Other.Dom; E : Typo.Dom; END C; END T;");
+        let m = &c.models[0];
+        let at = Scope { model: m, topic: m.topics.first() };
+        let unresolved = |name: &str| c.kind(at, &Type::Named(name.into())).unwrap_err();
+        assert_eq!(unresolved("Missing"), Unresolved { name: "Missing".into(), missing: vec!["More".into()] });
+        assert_eq!(unresolved("Other.Dom"), Unresolved { name: "Other.Dom".into(), missing: vec!["Other".into()] });
+        assert_eq!(unresolved("Typo.Dom"), Unresolved { name: "Typo.Dom".into(), missing: vec![] }, "no import brings it: an error");
+        let plain = catalog(SMALL);
+        assert_eq!(plain.kind(scope(&plain), &Type::Named("Gone".into())).unwrap_err().missing, Vec::<String>::new());
+    }
+
+    #[test]
+    fn ili_names_are_resolved_through_topics_models_and_unqualified_imports() {
+        let files = vec![
+            ("a.ili".to_string(), model("DOMAIN Num = 1 .. 9; TOPIC T = DOMAIN InTopic = 0.5 .. 9.5; END T;").replace("MODEL M", "MODEL A").replace("END M.", "END A.").into_bytes()),
+            (
+                "m.ili".to_string(),
+                model("IMPORTS UNQUALIFIED A; TOPIC U = DOMAIN Own = TEXT; CLASS C = P : Num; Q : A.Num; R : A.T.InTopic; S : Own; O : U.Own; END C; END U; TOPIC V EXTENDS U = END V;")
+                    .into_bytes(),
+            ),
+        ];
+        let c = Catalog::from_files(&files).unwrap();
+        let class = c.class("M.U.C").unwrap();
+        let kinds: Vec<_> = c
+            .attributes(class)
+            .unwrap()
+            .iter()
+            .map(|r| c.kind(Scope { model: r.model, topic: r.topic }, &r.attribute.ty).unwrap())
+            .collect();
+        assert_eq!(kinds, [Kind::Integer, Kind::Integer, Kind::Float, Kind::Text, Kind::Text]);
+        // A class of the topic a topic extends is also its class (manual 2.5.3).
+        assert_eq!(c.class("M.V.C").unwrap().topic.unwrap().name, "U");
+        assert!(c.class("M.U.Nope").is_none() && c.class("Nope.U.C").is_none() && c.class("U.C").is_none());
+        assert_eq!(
+            c.concrete_classes(&c.models[1], &c.models[1].topics[1]).iter().map(|c| c.class.name.as_str()).collect::<Vec<_>>(),
+            ["C"]
+        );
+    }
+
+    #[test]
+    fn ili_a_class_extended_in_an_extending_topic_keeps_the_attributes_of_its_base() {
+        let c = catalog(
+            "TOPIC T = CLASS C = A : TEXT; B : 1 .. 9; END C; END T;\n\
+             TOPIC U EXTENDS T = CLASS C (EXTENDED) = B (EXTENDED) : MANDATORY 1 .. 5; D : TEXT; END C; END U;",
+        );
+        let class = c.class("M.U.C").unwrap();
+        assert_eq!(class.topic.unwrap().name, "U");
+        let names: Vec<_> = c.attributes(class).unwrap().iter().map(|r| (r.attribute.name.clone(), r.attribute.mandatory)).collect();
+        assert_eq!(names, [("A".to_string(), false), ("B".to_string(), true), ("D".to_string(), false)]);
+    }
+
+    fn embedded(body: &str, class: &str) -> Vec<String> {
+        let c = catalog(&format!("TOPIC T = CLASS A = END A; CLASS B = END B; CLASS E EXTENDS B = END E; {body} END T;"));
+        c.embedded_roles(c.class(&format!("M.T.{class}")).unwrap()).unwrap()
+    }
+
+    #[test]
+    fn ili_associations_are_embedded_as_the_manual_says() {
+        // One role admits several: the class of that role holds the reference, named by the other.
+        assert_eq!(embedded("ASSOCIATION R = a -- {1} A; b -- {0..*} B; END R;", "B"), ["a"]);
+        assert!(embedded("ASSOCIATION R = a -- {1} A; b -- {0..*} B; END R;", "A").is_empty());
+        // The subclasses of that class hold it too.
+        assert_eq!(embedded("ASSOCIATION R = a -- {1} A; b -- {0..*} B; END R;", "E"), ["a"]);
+        // Both admit one: the second role's class holds the reference, named by the first.
+        assert_eq!(embedded("ASSOCIATION R = a -- {0..1} A; b -- {0..1} B; END R;", "B"), ["a"]);
+        // Both admit several, more than two roles, or identifiers of their own: a class of the objects.
+        assert!(embedded("ASSOCIATION R = a -- {*} A; b -- {*} B; END R;", "B").is_empty());
+        assert!(embedded("ASSOCIATION R = a -- A; b -- {0..1} B; c -- {0..1} A; END R;", "B").is_empty());
+        assert!(embedded("ASSOCIATION R (OID) = a -- {1} A; b -- {0..*} B; END R;", "B").is_empty());
+        assert!(embedded("ASSOCIATION R = OID AS INTERLIS.UUIDOID; a -- {1} A; b -- {0..*} B; END R;", "B").is_empty());
+        // A composition is {0..1} at its whole.
+        assert_eq!(embedded("ASSOCIATION R = a -<#> A; b -- B; END R;", "B"), ["a"]);
+        // A target in another topic cannot hold it.
+        let c = catalog(
+            "TOPIC T = CLASS A = END A; END T; TOPIC U = CLASS B = END B; ASSOCIATION R = a -- {1} T.A; b -- {0..*} B; END R; END U;",
+        );
+        assert_eq!(c.embedded_roles(c.class("M.U.B").unwrap()).unwrap(), ["a"]);
+        let c = catalog(
+            "TOPIC T = CLASS A = END A; END T; TOPIC U = CLASS B = END B; ASSOCIATION R = a -- {1} B; b -- {0..*} T.A; END R; END U;",
+        );
+        assert!(c.embedded_roles(c.class("M.T.A").unwrap()).unwrap().is_empty());
+    }
+
+    #[test]
+    fn ili_models_in_two_files_are_one_catalog_whatever_the_order() {
+        let a = model(SMALL).into_bytes();
+        let b = model("TOPIC T = CLASS C = N : 1 .. 9; END C; END T;").into_bytes();
+        let ab = Catalog::from_files(&[("a.ili".into(), a.clone()), ("copy.ili".into(), a.clone())]).unwrap();
+        assert_eq!(ab.models.len(), 1, "a copy of one file");
+        let e = Catalog::from_files(&[("a.ili".into(), a), ("b.ili".into(), b)]).err().unwrap().to_string();
+        assert!(e.contains("the model M is in both a.ili and b.ili"), "{e}");
+        let e = Catalog::from_files(&[("bad.ili".into(), b"INTERLIS 2.3; MODEL".to_vec())]).err().unwrap().to_string();
+        assert!(e.contains("bad.ili") && e.contains("line 1"), "{e}");
+    }
+
+    /// The models of the cadastral exchange: `LADMCOL_MODELS=<directory with the .ili files>`.
+    #[test]
+    #[ignore = "needs the models of the cadastral exchange"]
+    fn ili_the_cadastral_models_are_read_whatever_the_order_of_the_files() {
+        let dir = std::env::var("LADMCOL_MODELS").expect("set LADMCOL_MODELS");
+        let mut files: Vec<(String, Vec<u8>)> = std::fs::read_dir(&dir)
+            .unwrap()
+            .map(|e| e.unwrap().path())
+            .filter(|p| p.extension().is_some_and(|e| e == "ili"))
+            .map(|p| (p.display().to_string(), std::fs::read(&p).unwrap()))
+            .collect();
+        files.sort();
+        // Copies of one file (`_0`, other case) are the same model, kept once.
+        let unique = files;
+        let describe = |c: &Catalog| {
+            let mut out: Vec<String> = Vec::new();
+            for m in &c.models {
+                for t in &m.topics {
+                    for class in c.concrete_classes(m, t) {
+                        let attributes = c.attributes(class).unwrap();
+                        let kinds: Vec<_> = attributes
+                            .iter()
+                            .map(|r| {
+                                format!(
+                                    "{}:{:?}",
+                                    r.attribute.name,
+                                    c.kind(Scope { model: r.model, topic: r.topic }, &r.attribute.ty).map_err(|e| e.name)
+                                )
+                            })
+                            .collect();
+                        out.push(format!("{}.{}.{} {}", m.name, t.name, class.class.name, kinds.join(",")));
+                    }
+                }
+            }
+            out.sort();
+            out
+        };
+        let forward = Catalog::from_files(&unique).unwrap();
+        let mut reversed = unique.clone();
+        reversed.reverse();
+        let backward = Catalog::from_files(&reversed).unwrap();
+        assert_eq!(describe(&forward), describe(&backward));
+        assert_eq!(forward.models.len(), 6, "six models in nine files");
+        let unresolved: Vec<_> = describe(&forward).into_iter().filter(|l| l.contains("Err(")).collect();
+        assert!(unresolved.is_empty(), "{unresolved:#?}");
+        // The classes of the model of application.
+        assert!(
+            forward
+                .class("Modelo_Aplicacion_Transferencia_Gestion_Catastral_LADMCOL_V2_0.Transferencia_Gestion_Catastral.TGC_Predio")
+                .is_some()
+        );
+    }
+}

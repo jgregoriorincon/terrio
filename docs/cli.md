@@ -3984,7 +3984,8 @@ creation can succeed with an empty output if every selected route fails.
 terrio interlis-import transfer.xtf cadastre.gpkg --epsg 9377 --json
 ```
 
-Writes an INTERLIS 2.3 transfer file (XTF) as a GeoPackage, read without the `.ili` model. The
+Writes an INTERLIS 2.3 transfer file (XTF) as a GeoPackage. Without `--models` it is read without
+the `.ili` model and every value is text (see [With the models](#with-the-models) below). The
 tables of the classes are those of `terrio convert` (see [INTERLIS](formats.md#interlis)); the
 references are also recorded as relations of the
 [Related Tables extension](https://docs.ogc.org/is/18-000/18-000.html), in
@@ -4009,6 +4010,28 @@ column, is an error.
 GDAL names a relationship after its two tables, so of several relations between the same two
 tables it lists one; all of them are in `gpkgext_relations`. The input is a local file: `/vsizip/`
 and other virtual paths, which `convert` reads, are not.
+
+### With the models
+
+`--models PATH` (repeatable; each a `.ili` file or a directory of them) types the tables with the
+INTERLIS 2.3 models. Without it the output is the same as before.
+
+- Columns are `INTEGER`, `REAL`, `BOOLEAN`, `DATE`, `DATETIME` or `TEXT` as the attribute's type
+  says; structures, `BAG` and `LIST` are JSON. Enumerations stay text. `MANDATORY` is only
+  reported (`missing_mandatory`), not a `NOT NULL`.
+- A class of the models named in the file's header with no objects is an empty table, with a
+  geometry column when the model gives it one (`empty_tables`). Abstract classes get none.
+- Nothing is dropped or changed. If one value does not fit the column's type, the whole column is
+  text and the report lists it with an example (`text_columns`): integers must fit 64 bits, a real
+  must come back digit for digit from a double, a boolean is `true` or `false`, a date is a valid
+  `YYYY-MM-DD` of the years 1582 to 2999 of the manual.
+- A field the model lacks is kept as text (`unknown_fields`). A class it does not define is a table
+  as without models (`unknown_classes`).
+- A model the file names but `--models` lacks is in `missing_models`, and its classes are imported
+  untyped. `IMPORTS` are resolved among the models given; one that is imported but not given makes
+  the columns that depend on it text.
+- A model that is not valid INTERLIS 2.3, a type no model defines, or nesting deeper than 32 is an
+  error naming the file and line; the output is not written.
 
 ## GeoPackage repacking
 

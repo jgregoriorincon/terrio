@@ -91,12 +91,17 @@ pub struct InterlisImportArgs {
     /// The EPSG code of the geometries, which the file does not declare (not reprojected).
     #[arg(long)]
     epsg: Option<u32>,
+    /// An INTERLIS model (`.ili` file) or a directory of them; repeat it for several. With the
+    /// models the columns have the types of the model and the classes without objects get empty
+    /// tables.
+    #[arg(long = "models", value_name = "PATH")]
+    models: Vec<String>,
     /// Print what was written as JSON.
     #[arg(long)]
     json: bool,
 }
 pub fn interlis_import(args: InterlisImportArgs) -> terrio::Result<()> {
-    let report = super::quiet(|| terrio::import_interlis_gpkg(&args.input, &args.output, args.epsg))?;
+    let report = super::quiet(|| terrio::import_interlis_gpkg(&args.input, &args.output, args.epsg, &args.models))?;
     if args.json {
         println!("{}", serde_json::to_string_pretty(&report).map_err(|e| terrio::Error::InvalidData(e.to_string()))?);
         return Ok(());
@@ -114,6 +119,30 @@ pub fn interlis_import(args: InterlisImportArgs) -> terrio::Result<()> {
     }
     if !report.unrelated.is_empty() {
         println!("Not related, as the file does not say what they join: {}", report.unrelated.join(", "));
+    }
+    if !report.missing_models.is_empty() {
+        println!("Models not given, so what depends on them is text: {}", report.missing_models.join(", "));
+    }
+    if !report.unknown_classes.is_empty() {
+        println!("Classes no model given defines, written as without the model: {}", report.unknown_classes.join(", "));
+    }
+    if !args.models.is_empty() {
+        for (count, what) in [
+            (report.empty_tables, "Empty tables for classes without objects"),
+            (report.unknown_fields.len(), "Fields the model does not have, kept as text"),
+            (report.text_columns.len(), "Columns kept as text because a value does not fit the type of the model"),
+            (report.missing_mandatory, "Values of MANDATORY attributes the file does not have"),
+        ] {
+            if count > 0 {
+                println!("{what}: {count}");
+            }
+        }
+        for field in &report.unknown_fields {
+            println!("  not in the model: {field}");
+        }
+        for c in &report.text_columns {
+            println!("  text, not {}: {}.{} (for example {:?})", c.expected, c.table, c.column, c.example);
+        }
     }
     Ok(())
 }

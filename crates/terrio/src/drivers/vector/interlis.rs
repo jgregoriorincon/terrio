@@ -166,14 +166,18 @@ struct Collected {
     fields: Vec<(String, bool)>,
     /// The attribute that holds the layer's geometry.
     geometry: Option<String>,
+    /// The class as the objects name it (`Model.Topic.Class`), and whether objects of two models
+    /// share the layer.
+    qualified: String,
+    mixed: bool,
     index: HashMap<String, usize>,
     rows: Rows,
 }
 
 impl Collected {
-    fn new(name: String, spool: bool) -> Result<Self> {
+    fn new(name: String, qualified: String, spool: bool) -> Result<Self> {
         let rows = if spool { Rows::Spool { out: BufWriter::new(super::spill()?), count: 0 } } else { Rows::Memory(Vec::new()) };
-        Ok(Self { name, fields: Vec::new(), geometry: None, index: HashMap::new(), rows })
+        Ok(Self { name, fields: Vec::new(), geometry: None, qualified, mixed: false, index: HashMap::new(), rows })
     }
 
     fn field(&mut self, name: &str, json: bool) -> usize {
@@ -278,6 +282,20 @@ pub(crate) struct Index {
     sizes: HashMap<u32, usize>,
     /// The `REF`s inside structures, which stay in their JSON values.
     pub nested: usize,
+    /// The models the header names.
+    pub models: Vec<String>,
+    /// The class of each layer, in the order of the layers.
+    pub classes: Vec<ClassName>,
+}
+
+/// The class a layer holds, as the objects name it.
+#[cfg_attr(not(feature = "sqlite"), allow(dead_code))]
+pub(crate) struct ClassName {
+    /// `Model.Topic.Class`; `None` when objects of two models share the layer (same topic and
+    /// class names), so that no model describes it.
+    pub qualified: Option<String>,
+    /// The attribute the layer's geometry comes from.
+    pub geometry: Option<String>,
 }
 
 #[cfg_attr(not(feature = "sqlite"), allow(dead_code))]
@@ -578,6 +596,15 @@ fn scan<R: BufRead>(mut input: R, spool: Option<u64>, mut index: Option<&mut Ind
                 return Err(Error::ResourceLimit(format!("INTERLIS: an object exceeds {limit} bytes")));
             }
         }
+        if let Some(index) = index.as_deref_mut()
+            && in_header
+            && depth == 3
+            && let Event::Start(e) | Event::Empty(e) = &event
+            && e.local_name().into_inner() == "MODEL"
+            && let Some(name) = xml::element(e, true)?.attr("NAME")
+        {
+            index.models.push(name.to_string());
+        }
         match &event {
             // The coding is UTF-8 (manual 3.3.3).
             Event::Decl(d) if d.encoding().is_some_and(|e| !e.is_ok_and(|e| e.eq_ignore_ascii_case("UTF-8"))) => {
@@ -673,6 +700,10 @@ fn scan<R: BufRead>(mut input: R, spool: Option<u64>, mut index: Option<&mut Ind
     if layers.is_empty() {
         return Err(invalid("no objects found"));
     }
+    if let Some(index) = index {
+        index.classes =
+            layers.iter().map(|l| ClassName { qualified: (!l.mixed).then(|| l.qualified.clone()), geometry: l.geometry.clone() }).collect();
+    }
     Ok(layers)
 }
 
@@ -693,12 +724,13 @@ fn add_object(
     let at = match by_name.get(&name) {
         Some(at) => *at,
         None => {
-            layers.push(Collected::new(name.clone(), spool)?);
+            layers.push(Collected::new(name.clone(), object.name.clone(), spool)?);
             by_name.insert(name, layers.len() - 1);
             layers.len() - 1
         }
     };
     let layer = &mut layers[at];
+    layer.mixed |= layer.qualified != object.name;
     let mut geometry_parts = Vec::new();
     let mut attributes = Map::new();
     for attribute in &object.children {

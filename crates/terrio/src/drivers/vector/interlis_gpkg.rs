@@ -11,9 +11,15 @@
 //!
 //! Without the model, a class without `TID` that refers to one object, or to more than two, says
 //! nothing about what it joins: it is reported and not related.
+//!
+//! With the INTERLIS models (`.ili`), the columns take the types the model declares, the classes
+//! without objects get empty tables, and what the models do not say is reported (see
+//! `interlis_types`). Without them the output is that of a conversion.
 
 use super::geopackage::Builder;
+use super::ili::Catalog;
 use super::interlis::{self, Index};
+use super::interlis_types::Typing;
 use crate::{Error, Result};
 use std::collections::{BTreeMap, BTreeSet};
 use wbvector::Layer;
@@ -37,6 +43,36 @@ pub struct InterlisImport {
     pub split: usize,
     /// Classes without `TID` whose references are not in exactly two fields, which are not related.
     pub unrelated: Vec<String>,
+    /// With models: the models that the file or a model given names and that were not given. What
+    /// depends on them is text, as without models.
+    pub missing_models: Vec<String>,
+    /// With models: the tables of classes that no model given defines, written as without models.
+    pub unknown_classes: Vec<String>,
+    /// With models: the fields of the file that the model of their class does not have, kept as
+    /// text or JSON, as `Table.field`.
+    pub unknown_fields: Vec<String>,
+    /// With models: the columns where a value does not fit the type of the model, which are text
+    /// (JSON for structures), with the first such value.
+    pub text_columns: Vec<TextColumn>,
+    /// With models: the tables of classes of the models that the file has no object of.
+    pub empty_tables: usize,
+    /// With models: the values of `MANDATORY` attributes that the file does not have. They are
+    /// counted, not refused.
+    pub missing_mandatory: usize,
+}
+
+/// A column that is text where the model declares another type.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+pub struct TextColumn {
+    /// The table.
+    pub table: String,
+    /// The column.
+    pub column: String,
+    /// The type the model declares: `integer`, `real`, `boolean`, `date`, `date and time` or
+    /// `structure`.
+    pub expected: &'static str,
+    /// A value that does not fit it (up to 80 characters).
+    pub example: String,
 }
 
 /// A mapping table to write.
@@ -150,11 +186,53 @@ fn check_names(schemas: &[Layer]) -> Result<()> {
     }
 }
 
+/// The tables of the classes of the models the file names that it has no object of, with their
+/// columns.
+fn empty_tables(
+    catalog: &Catalog,
+    header: &[String],
+    classes: &[interlis::ClassName],
+    taken: &[Layer],
+    report: &mut InterlisImport,
+) -> Result<Vec<(Layer, Typing)>> {
+    let mut names: BTreeSet<String> = taken.iter().map(|l| l.name.clone()).collect();
+    let mut out = Vec::new();
+    // The models of the header, and those the objects name (a header may be left out).
+    let used = classes.iter().filter_map(|c| c.qualified.as_deref()?.split('.').next());
+    for name in header.iter().map(String::as_str).chain(used).collect::<BTreeSet<_>>() {
+        let Some(model) = catalog.model(name) else { continue };
+        for topic in model.topics.iter().filter(|t| !t.is_abstract) {
+            for class in catalog.concrete_classes(model, topic) {
+                let table = format!("{}.{}", topic.name, class.class.name);
+                if names.insert(table.clone()) {
+                    let typing = Typing::of_empty_class(catalog, class, &table, report)?;
+                    typing.finish(report);
+                    out.push((typing.schema(&table), typing));
+                    report.empty_tables += 1;
+                }
+            }
+        }
+    }
+    Ok(out)
+}
+
+/// The models that the file names (in its header) and the catalog lacks.
+fn absent(catalog: &Catalog, header: &[String], report: &mut InterlisImport) {
+    for model in header {
+        if catalog.model(model).is_none() && !report.missing_models.contains(model) {
+            report.missing_models.push(model.clone());
+        }
+    }
+    report.missing_models.sort();
+}
+
 /// Imports the XTF file at `src` as the GeoPackage `dst`, which is replaced only on success.
-/// `epsg` is the CRS of the geometries, which the file does not declare. Memory grows with the
-/// number of objects, not with the size of the file.
+/// `epsg` is the CRS of the geometries, which the file does not declare. `models` are INTERLIS
+/// model files (`.ili`) or directories of them: with them the columns have the types of the
+/// models (see [`InterlisImport`]), and without them every value is text or JSON. Memory grows with
+/// the number of objects, not with the size of the file.
 #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
-pub fn import_interlis_gpkg(src: &str, dst: &str, epsg: Option<u32>) -> Result<InterlisImport> {
+pub fn import_interlis_gpkg(src: &str, dst: &str, epsg: Option<u32>, models: &[String]) -> Result<InterlisImport> {
     use crate::formats::VectorDriver;
     use crate::stream::GpkgLayersSink;
     use std::path::Path;
@@ -166,7 +244,10 @@ pub fn import_interlis_gpkg(src: &str, dst: &str, epsg: Option<u32>) -> Result<I
     if crate::stream::same_dataset(src, dst, VectorDriver::GPKG) {
         return Err(Error::InvalidArgument("the source and the output are the same file".into()));
     }
-    let (streams, index) = interlis::open_indexed(src)?;
+    // Read first: a model that cannot be read stops the import before the file is.
+    let catalog = if models.is_empty() { None } else { Some(Catalog::load(models)?) };
+    let (streams, mut index) = interlis::open_indexed(src)?;
+    let (header, classes) = (std::mem::take(&mut index.models), std::mem::take(&mut index.classes));
     let spatial: Vec<bool> = streams.iter().map(|s| s.spatial).collect();
     let mut features = Vec::new();
     let mut schemas = Vec::new();
@@ -179,6 +260,31 @@ pub fn import_interlis_gpkg(src: &str, dst: &str, epsg: Option<u32>) -> Result<I
     let mut report = InterlisImport { tables: schemas.len(), nested: index.nested, ..Default::default() };
     let mappings = plan(&schemas, &index, &mut report);
     drop(index);
+
+    // What the models say: a first pass over the values of every typed table, which the temporary
+    // files of the reader allow without reading the XML again.
+    let mut typings: Vec<Option<Typing>> = schemas.iter().map(|_| None).collect();
+    let mut empty = Vec::new();
+    if let Some(catalog) = &catalog {
+        absent(catalog, &header, &mut report);
+        for (i, rows) in features.iter().enumerate() {
+            let Some(mut typing) = Typing::of_layer(catalog, &schemas[i], &classes[i], &mut report)? else { continue };
+            let mut again = rows.reopen();
+            loop {
+                let batch = again.next_features(65_536, 8 << 20)?;
+                if batch.is_empty() {
+                    break;
+                }
+                typing.observe(&batch);
+            }
+            typing.finish(&mut report);
+            typings[i] = Some(typing);
+        }
+        empty = empty_tables(catalog, &header, &classes, &schemas, &mut report)?;
+    }
+    report.tables += empty.len();
+    let (schemas, spatial) = typed_tables(schemas, spatial, &typings, empty, epsg);
+    check_names(&schemas)?;
 
     // The sink takes a layer with a geometry type as a spatial one, whatever its field names.
     let declared: Vec<Layer> = schemas
@@ -209,9 +315,12 @@ pub fn import_interlis_gpkg(src: &str, dst: &str, epsg: Option<u32>) -> Result<I
             .ok_or_else(|| Error::Unsupported("a class has a field the GeoPackage cannot hold as an attribute".into()))?;
         for (i, mut rows) in features.into_iter().enumerate() {
             loop {
-                let batch = rows.next_features(65_536, 8 << 20)?;
+                let mut batch = rows.next_features(65_536, 8 << 20)?;
                 if batch.is_empty() {
                     break;
+                }
+                if let Some(typing) = &typings[i] {
+                    batch.iter_mut().for_each(|f| typing.convert(f));
                 }
                 let mut chunk = Layer::new(&schemas[i].name);
                 chunk.schema = schemas[i].schema.clone();
@@ -224,24 +333,96 @@ pub fn import_interlis_gpkg(src: &str, dst: &str, epsg: Option<u32>) -> Result<I
     Ok(report)
 }
 
+/// The tables as they are written: those of the file, typed when a model describes them, then the
+/// empty ones of the models; with whether each has a geometry.
+fn typed_tables(
+    schemas: Vec<Layer>,
+    spatial: Vec<bool>,
+    typings: &[Option<Typing>],
+    empty: Vec<(Layer, Typing)>,
+    epsg: Option<u32>,
+) -> (Vec<Layer>, Vec<bool>) {
+    let mut tables = Vec::new();
+    let mut geometries = Vec::new();
+    let from_file = schemas.into_iter().zip(spatial).zip(typings);
+    for ((schema, has_geometry), typing) in from_file {
+        let has_geometry = has_geometry || typing.as_ref().is_some_and(|t| t.geometry);
+        let schema = match typing {
+            Some(t) => t.schema(&schema.name),
+            None => schema,
+        };
+        tables.push(located(schema, has_geometry, epsg));
+        geometries.push(has_geometry);
+    }
+    for (schema, typing) in empty {
+        tables.push(located(schema, typing.geometry, epsg));
+        geometries.push(typing.geometry);
+    }
+    (tables, geometries)
+}
+
 /// [`import_interlis_gpkg`] in memory: the XTF `bytes` (up to 256 MiB) as the bytes of a
-/// GeoPackage.
-pub fn import_interlis_gpkg_bytes(bytes: &[u8], epsg: Option<u32>) -> Result<(Vec<u8>, InterlisImport)> {
+/// GeoPackage. `models` are the `.ili` files as (name, bytes), among which `IMPORTS` are resolved.
+pub fn import_interlis_gpkg_bytes(bytes: &[u8], epsg: Option<u32>, models: &[(String, Vec<u8>)]) -> Result<(Vec<u8>, InterlisImport)> {
     if let Some(code) = epsg {
         crate::crs::SpatialRef::from_epsg(code)?;
     }
     crate::formats::check_allowed_bytes("upload.xtf", bytes, Some(crate::formats::Kind::Vector))?;
-    let (layers, index) = interlis::read_indexed(bytes)?;
+    let catalog = if models.is_empty() { None } else { Some(Catalog::from_files(models)?) };
+    let (mut layers, mut index) = interlis::read_indexed(bytes)?;
+    let (header, classes) = (std::mem::take(&mut index.models), std::mem::take(&mut index.classes));
     let spatial: Vec<bool> = layers.iter().map(|l| l.features.iter().any(|f| f.geometry.is_some())).collect();
-    let layers: Vec<Layer> = layers.into_iter().zip(&spatial).map(|(l, &s)| located(l, s, epsg)).collect();
     check_names(&layers)?;
     let mut report = InterlisImport { tables: layers.len(), nested: index.nested, ..Default::default() };
     let mappings = plan(&layers, &index, &mut report);
-    let mut builder = Builder::new();
-    for layer in &layers {
-        builder.add_layer(layer)?;
+    let mut typings: Vec<Option<Typing>> = layers.iter().map(|_| None).collect();
+    let mut empty = Vec::new();
+    if let Some(catalog) = &catalog {
+        absent(catalog, &header, &mut report);
+        for (i, layer) in layers.iter().enumerate() {
+            let Some(mut typing) = Typing::of_layer(catalog, layer, &classes[i], &mut report)? else { continue };
+            typing.observe(&layer.features);
+            typing.finish(&mut report);
+            typings[i] = Some(typing);
+        }
+        empty = empty_tables(catalog, &header, &classes, &layers, &mut report)?;
     }
-    relate(&mut builder, &layers, &spatial, mappings)?;
+    report.tables += empty.len();
+    for (layer, typing) in layers.iter_mut().zip(&typings) {
+        if let Some(typing) = typing {
+            layer.features.iter_mut().for_each(|f| typing.convert(f));
+        }
+    }
+    let shapes = layers.iter().map(|l| {
+        let mut shape = Layer::new(&l.name);
+        shape.schema = l.schema.clone();
+        shape
+    });
+    let (tables, spatial) = typed_tables(shapes.collect(), spatial, &typings, empty, epsg);
+    check_names(&tables)?;
+    let mut builder = Builder::new();
+    for (i, table) in tables.iter().enumerate() {
+        match layers.get_mut(i) {
+            // The features are those of the file, converted, in the table the typing gives.
+            Some(layer) => {
+                let mut layer_out = table.clone();
+                layer_out.features = std::mem::take(&mut layer.features);
+                // A table the model gives a geometry that no object has one in.
+                if spatial[i] && layer_out.features.iter().all(|f| f.geometry.is_none()) {
+                    layer_out.geom_type = Some(wbvector::GeometryType::GeometryCollection);
+                }
+                builder.add_layer(&layer_out)?;
+            }
+            None => {
+                let mut empty = table.clone();
+                if spatial[i] {
+                    empty.geom_type = Some(wbvector::GeometryType::GeometryCollection);
+                }
+                builder.add_layer(&empty)?;
+            }
+        }
+    }
+    relate(&mut builder, &tables, &spatial, mappings)?;
     Ok((builder.finish()?, report))
 }
 
@@ -295,7 +476,10 @@ mod tests {
 
     fn check(db: &Db, report: &InterlisImport) {
         let unrelated = vec!["T.One".into(), "T.Three".into()];
-        assert_eq!(*report, InterlisImport { tables: 7, relations: 3, dangling: 3, unpaired: 2, nested: 1, split: 1, unrelated });
+        assert_eq!(
+            *report,
+            InterlisImport { tables: 7, relations: 3, dangling: 3, unpaired: 2, nested: 1, split: 1, unrelated, ..Default::default() }
+        );
         assert_eq!(
             texts(db, "gpkgext_relations", &[1, 3, 5, 6]),
             [
@@ -312,7 +496,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let path = |name: &str| dir.path().join(name).to_str().unwrap().to_string();
         std::fs::write(path("a.xtf"), cadastre()).unwrap();
-        let report = import_interlis_gpkg(&path("a.xtf"), &path("a.gpkg"), None).unwrap();
+        let report = import_interlis_gpkg(&path("a.xtf"), &path("a.gpkg"), None, &[]).unwrap();
         let db = Db::open(&dir.path().join("a.gpkg")).unwrap();
         assert_eq!(pairs(&db, "T.Parcel__Owner__Person"), [(1, 1)]);
         assert_eq!(pairs(&db, "T.Parcel__Owner__Company"), [(2, 1)]);
@@ -335,7 +519,7 @@ mod tests {
 
     #[test]
     fn xtf_import_in_memory_adds_the_same_relations() {
-        let (bytes, report) = import_interlis_gpkg_bytes(cadastre().as_bytes(), None).unwrap();
+        let (bytes, report) = import_interlis_gpkg_bytes(cadastre().as_bytes(), None, &[]).unwrap();
         let db = Db::new(bytes).unwrap();
         assert_eq!(pairs(&db, "T.Parcel__Owner__Person"), [(1, 1)]);
         assert_eq!(pairs(&db, "T.UnitParcel__link"), [(1, 1)]);
@@ -344,7 +528,7 @@ mod tests {
 
     #[test]
     fn xtf_import_gives_the_epsg_to_the_tables_with_geometries_only() {
-        let (bytes, _) = import_interlis_gpkg_bytes(cadastre().as_bytes(), Some(9377)).unwrap();
+        let (bytes, _) = import_interlis_gpkg_bytes(cadastre().as_bytes(), Some(9377), &[]).unwrap();
         let db = Db::new(bytes).unwrap();
         let text = |v: &Value| match v {
             Value::Text(s) => s.clone(),
@@ -353,13 +537,13 @@ mod tests {
         };
         let columns = db.table("gpkg_geometry_columns").unwrap().rows;
         assert_eq!(columns.iter().map(|r| (text(&r[0]), text(&r[3]))).collect::<Vec<_>>(), [("T.Unit".into(), "9377".into())]);
-        assert!(import_interlis_gpkg_bytes(cadastre().as_bytes(), Some(999_999)).is_err());
+        assert!(import_interlis_gpkg_bytes(cadastre().as_bytes(), Some(999_999), &[]).is_err());
     }
 
     #[test]
     fn xtf_import_without_references_declares_no_related_tables() {
         let xtf = transfer(r#"<M.T BID="b1"><M.T.A TID="1"/></M.T>"#);
-        let (bytes, report) = import_interlis_gpkg_bytes(xtf.as_bytes(), None).unwrap();
+        let (bytes, report) = import_interlis_gpkg_bytes(xtf.as_bytes(), None, &[]).unwrap();
         assert_eq!(report.relations, 0);
         assert!(Db::new(bytes).unwrap().table("gpkgext_relations").is_err());
     }
@@ -370,7 +554,7 @@ mod tests {
             r#"<M.T BID="b"><M.T.A TID="a"/><M.T.B TID="b"/><M.T.L><x REF="a"/><y REF="a"/></M.T.L><M.T.L><x REF="a"/><y REF="b"/></M.T.L></M.T>
             <M.U BID="c"><M.U.A TID="u"/><M.U.R TID="r"><to REF="a"/></M.U.R><M.U.R TID="s"><to REF="u"/></M.U.R></M.U>"#,
         );
-        let (bytes, report) = import_interlis_gpkg_bytes(xtf.as_bytes(), None).unwrap();
+        let (bytes, report) = import_interlis_gpkg_bytes(xtf.as_bytes(), None, &[]).unwrap();
         assert_eq!((report.relations, report.split), (4, 2));
         let db = Db::new(bytes).unwrap();
         assert_eq!(texts(&db, "gpkgext_relations", &[6]), [["T.L__link__A__A"], ["T.L__link__A__B"], ["U.R__to__T.A"], ["U.R__to__U.A"]]);
@@ -384,7 +568,7 @@ mod tests {
         let path = |name: &str| dir.path().join(name).to_str().unwrap().to_string();
         let body = r#"<M.T BID="b1"><M.T.A TID="1"/></M.T><M.T BID="b2"><M.T.A TID="1"/></M.T>"#;
         std::fs::write(path("a.xtf"), transfer(body)).unwrap();
-        let error = import_interlis_gpkg(&path("a.xtf"), &path("a.gpkg"), None).unwrap_err();
+        let error = import_interlis_gpkg(&path("a.xtf"), &path("a.gpkg"), None, &[]).unwrap_err();
         assert!(error.to_string().contains("identifies two objects"), "{error}");
         assert!(!dir.path().join("a.gpkg").exists());
     }
@@ -398,7 +582,7 @@ mod tests {
         let path = |name: &str| dir.path().join(name).to_str().unwrap().to_string();
         let body = r#"<M.T BID="b"><M.T.P TID="p1"/><M.T.P TID="p2"/><M.T.Q TID="q1"/><M.T.L><x REF="p1"/><x REF="p2"/><y REF="q1"/></M.T.L></M.T>"#;
         std::fs::write(path("a.xtf"), transfer(body)).unwrap();
-        let error = import_interlis_gpkg(&path("a.xtf"), &path("a.gpkg"), None).unwrap_err();
+        let error = import_interlis_gpkg(&path("a.xtf"), &path("a.gpkg"), None, &[]).unwrap_err();
         assert!(error.to_string().contains("x appears twice"), "{error}");
         assert!(!dir.path().join("a.gpkg").exists());
     }
@@ -414,13 +598,13 @@ mod tests {
             [(r#"<M.T.A TID="1"/><M.T.B TID="1"/>"#, "identifies two objects"), (r#"<M.T.A TID="1"><fid>x</fid></M.T.A>"#, "primary key")]
         {
             std::fs::write(path("a.xtf"), transfer(&format!(r#"<M.T BID="b">{body}</M.T>"#))).unwrap();
-            let error = import_interlis_gpkg(&path("a.xtf"), &path("a.gpkg"), None).unwrap_err();
+            let error = import_interlis_gpkg(&path("a.xtf"), &path("a.gpkg"), None, &[]).unwrap_err();
             assert!(error.to_string().contains(message), "{error}");
             assert_eq!(std::fs::read(path("a.gpkg")).unwrap(), b"before");
             assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 2, "no temporary file is left");
         }
         std::fs::write(path("a.xtf"), cadastre()).unwrap();
-        let error = import_interlis_gpkg(&path("a.xtf"), &path("a.xtf"), None).unwrap_err();
+        let error = import_interlis_gpkg(&path("a.xtf"), &path("a.xtf"), None, &[]).unwrap_err();
         assert!(error.to_string().contains("same file"), "{error}");
     }
 
@@ -432,23 +616,23 @@ mod tests {
         std::fs::write(path("a.xtf"), cadastre()).unwrap();
         std::fs::write(path("real.gpkg"), b"before").unwrap();
         std::os::unix::fs::symlink(path("real.gpkg"), path("link.gpkg")).unwrap();
-        import_interlis_gpkg(&path("a.xtf"), &path("link.gpkg"), None).unwrap();
+        import_interlis_gpkg(&path("a.xtf"), &path("link.gpkg"), None, &[]).unwrap();
         assert!(std::fs::symlink_metadata(path("link.gpkg")).unwrap().is_symlink());
         let written = std::fs::read(path("real.gpkg")).unwrap();
         assert!(written.starts_with(b"SQLite format 3"));
 
         std::fs::write(path("real.gpkg-wal"), [0u8; 64]).unwrap();
-        assert!(import_interlis_gpkg(&path("a.xtf"), &path("real.gpkg"), None).is_err());
+        assert!(import_interlis_gpkg(&path("a.xtf"), &path("real.gpkg"), None, &[]).is_err());
         std::fs::remove_file(path("real.gpkg-wal")).unwrap();
         // Also left beside an output that does not exist.
         std::fs::write(path("new.gpkg-wal"), [0u8; 64]).unwrap();
-        assert!(import_interlis_gpkg(&path("a.xtf"), &path("new.gpkg"), None).is_err());
+        assert!(import_interlis_gpkg(&path("a.xtf"), &path("new.gpkg"), None, &[]).is_err());
         assert!(!dir.path().join("new.gpkg").exists());
 
         // A class named as the mapping table of another one.
         let xtf = transfer(r#"<M.T BID="b"><M.T.A TID="a"><r REF="a"/></M.T.A><M.T.A__r TID="b"/></M.T>"#);
         std::fs::write(path("a.xtf"), xtf).unwrap();
-        let error = import_interlis_gpkg(&path("a.xtf"), &path("real.gpkg"), None).unwrap_err();
+        let error = import_interlis_gpkg(&path("a.xtf"), &path("real.gpkg"), None, &[]).unwrap_err();
         assert!(error.to_string().contains("two tables are named"), "{error}");
         assert_eq!(std::fs::read(path("real.gpkg")).unwrap(), written);
     }
@@ -465,10 +649,205 @@ mod tests {
         // A mode the umask would cut, and a read-only one.
         for mode in [0o666, 0o444] {
             std::fs::set_permissions(path("a.gpkg"), std::fs::Permissions::from_mode(mode)).unwrap();
-            import_interlis_gpkg(&path("a.xtf"), &path("a.gpkg"), None).unwrap();
+            import_interlis_gpkg(&path("a.xtf"), &path("a.gpkg"), None, &[]).unwrap();
             assert_eq!(std::fs::metadata(path("a.gpkg")).unwrap().permissions().mode() & 0o777, mode);
         }
         let db = Db::open(&dir.path().join("a.gpkg")).unwrap();
         assert_eq!(texts(&db, "gpkg_contents", &[0])[0], ["T.Person"]);
+    }
+
+    // --- with the INTERLIS models ------------------------------------------------------------
+
+    const MODEL: &str = r#"INTERLIS 2.3;
+MODEL M (en) AT "u" VERSION "1" =
+  IMPORTS Far;
+  DOMAIN
+    Kind = (a, b (b1, b2));
+    Area = 0.00 .. 9999.99 [INTERLIS.m];
+    Count = 0 .. 99999;
+    Flag = BOOLEAN;
+    Pt = COORD 0.0 .. 9.0, 0.0 .. 9.0;
+  STRUCTURE Note = Text : TEXT; END Note;
+  TOPIC T =
+    CLASS Person = Name : MANDATORY TEXT*20; Age : Count; Mass : Area; Alive : Flag; Born : INTERLIS.XMLDate; Seen : INTERLIS.XMLDateTime;
+      Notes : BAG {0..*} OF Note; Class : Kind; Where : Pt; Other : Far.Dom; END Person;
+    CLASS Parcel = Code : TEXT; END Parcel;
+    CLASS Empty = Label : TEXT; Shape : SURFACE WITH (STRAIGHTS) VERTEX Pt WITHOUT OVERLAPS > 0.001; END Empty;
+    CLASS Abstract (ABSTRACT) = X : TEXT; END Abstract;
+    ASSOCIATION Owns = parcel -- {0..1} Parcel; owner -- {0..*} Person; END Owns;
+    ASSOCIATION Link = person -- {*} Person; parcel -- {*} Parcel; Share : 0 .. 100; END Link;
+  END T;
+END M.
+"#;
+
+    fn texts_of(rows: &[Vec<Value>], column: usize) -> Vec<String> {
+        rows.iter().map(|r| if let Value::Text(s) = &r[column] { s.clone() } else { String::new() }).collect()
+    }
+
+    fn model_files() -> Vec<(String, Vec<u8>)> {
+        vec![("m.ili".into(), MODEL.as_bytes().to_vec())]
+    }
+
+    fn typed(xtf: &str) -> (crate::VectorDataset, InterlisImport) {
+        let (bytes, report) = import_interlis_gpkg_bytes(xtf.as_bytes(), None, &model_files()).unwrap();
+        let file = tempfile::Builder::new().suffix(".gpkg").tempfile().unwrap();
+        std::fs::write(file.path(), bytes).unwrap();
+        (crate::open_vector(file.path().to_str().unwrap(), &Default::default()).unwrap(), report)
+    }
+
+    fn column(dataset: &crate::VectorDataset, table: &str) -> Vec<(String, wbvector::FieldType)> {
+        let layer = dataset.layers.iter().find(|l| l.name == table).unwrap_or_else(|| panic!("no table {table}"));
+        layer.schema.fields().iter().map(|f| (f.name.clone(), f.field_type)).collect()
+    }
+
+    fn value(dataset: &crate::VectorDataset, table: &str, field: &str, row: usize) -> wbvector::FieldValue {
+        let layer = dataset.layers.iter().find(|l| l.name == table).unwrap();
+        let at = layer.schema.fields().iter().position(|f| f.name == field).unwrap();
+        layer.features[row].attributes[at].clone()
+    }
+
+    const PEOPLE: &str = r#"<M.T BID="b"><M.T.Parcel TID="p1"><Code>X-1</Code></M.T.Parcel>
+        <M.T.Person TID="a"><Name>Ana</Name><Age>31</Age><Mass>12.5</Mass><Alive>true</Alive><Born>1990-02-28</Born><Seen>2020-01-15T17:03:31.892</Seen>
+          <Notes><M.Note><Text>hi</Text></M.Note></Notes><Class>b.b1</Class><parcel REF="p1"/></M.T.Person>
+        <M.T.Person TID="b"><Name>Bo</Name><Age>7</Age></M.T.Person></M.T>"#;
+
+    #[test]
+    fn xtf_import_with_models_types_the_columns_and_adds_empty_tables_for_the_other_classes() {
+        let (data, report) = typed(&transfer(PEOPLE));
+        use wbvector::FieldType::{Boolean, Date, DateTime, Float, Integer, Json, Text};
+        let person: Vec<_> = column(&data, "T.Person");
+        let expected = [
+            ("TID", Text),
+            ("Name", Text),
+            ("Age", Integer),
+            ("Mass", Float),
+            ("Alive", Boolean),
+            ("Born", Date),
+            ("Seen", DateTime),
+            ("Notes", Json),
+            ("Class", Text),
+            ("Other", Text),
+            ("parcel", Text),
+        ];
+        assert_eq!(person, expected.iter().map(|(n, t)| (n.to_string(), *t)).collect::<Vec<_>>());
+        assert_eq!(value(&data, "T.Person", "Age", 0), wbvector::FieldValue::Integer(31));
+        assert_eq!(value(&data, "T.Person", "Mass", 0), wbvector::FieldValue::Float(12.5));
+        assert_eq!(value(&data, "T.Person", "Alive", 0), wbvector::FieldValue::Boolean(true));
+        assert_eq!(value(&data, "T.Person", "Born", 0), wbvector::FieldValue::Date("1990-02-28".into()));
+        assert_eq!(value(&data, "T.Person", "Age", 1), wbvector::FieldValue::Integer(7));
+        assert_eq!(value(&data, "T.Person", "Mass", 1), wbvector::FieldValue::Null, "a value the file lacks stays absent");
+        // The geometry of a class is not a column; the class without objects is an empty table, spatial.
+        assert!(!column(&data, "T.Person").iter().any(|(n, _)| n == "Where"));
+        let empty = data.layers.iter().find(|l| l.name == "T.Empty").unwrap();
+        assert!(empty.features.is_empty());
+        let (bytes, _) = import_interlis_gpkg_bytes(transfer(PEOPLE).as_bytes(), None, &model_files()).unwrap();
+        let geometries = Db::new(bytes).unwrap().table("gpkg_geometry_columns").unwrap().rows;
+        let mut spatial = texts_of(&geometries, 0);
+        spatial.sort();
+        assert_eq!(spatial, ["T.Empty", "T.Person"], "the classes with a geometry in the model, with objects or not");
+        assert_eq!(column(&data, "T.Empty").len(), 2, "TID and Label");
+        assert!(data.layers.iter().all(|l| l.name != "T.Abstract"), "no table for an abstract class");
+        assert_eq!(report.empty_tables, 1);
+        // The embedded role is the column `parcel` of Person, and the reference is related as without models.
+        assert_eq!(report.relations, 1);
+        assert_eq!(
+            (report.missing_models.as_slice(), report.text_columns.len(), report.missing_mandatory),
+            (["Far".to_string()].as_slice(), 0, 0)
+        );
+    }
+
+    #[test]
+    fn xtf_import_with_models_makes_a_column_text_when_one_value_does_not_fit() {
+        let body = r#"<M.T BID="b"><M.T.Person TID="a"><Name>Ana</Name><Age>31</Age><Mass>1</Mass><Alive>true</Alive><Born>2020-02-30</Born></M.T.Person>
+            <M.T.Person TID="b"><Age>x</Age><Mass>0.1234567890123456789</Mass><Alive>yes</Alive><Born>2020-02-29</Born></M.T.Person></M.T>"#;
+        let (data, report) = typed(&transfer(body));
+        use wbvector::FieldType::Text;
+        for field in ["Age", "Mass", "Alive", "Born"] {
+            assert!(column(&data, "T.Person").contains(&(field.to_string(), Text)), "{field} is text");
+        }
+        // Nothing is dropped or changed: the values are as written.
+        assert_eq!(value(&data, "T.Person", "Age", 0), wbvector::FieldValue::Text("31".into()));
+        assert_eq!(value(&data, "T.Person", "Mass", 1), wbvector::FieldValue::Text("0.1234567890123456789".into()));
+        let listed: Vec<_> = report.text_columns.iter().map(|c| (c.column.as_str(), c.expected, c.example.as_str())).collect();
+        assert_eq!(
+            listed,
+            [
+                ("Age", "integer", "x"),
+                ("Mass", "real", "0.1234567890123456789"),
+                ("Alive", "boolean", "yes"),
+                ("Born", "date", "2020-02-30")
+            ]
+        );
+        assert_eq!(report.missing_mandatory, 1, "the second person has no Name");
+    }
+
+    #[test]
+    fn xtf_import_with_models_reports_what_the_models_do_not_say_and_keeps_it() {
+        let body = r#"<M.T BID="b"><M.T.Person TID="a"><Name>Ana</Name><Extra>1</Extra></M.T.Person><M.T.Stranger TID="s"><V>1</V></M.T.Stranger></M.T>
+            <Z.U BID="c"><Z.U.Other TID="o"><V>2</V></Z.U.Other></Z.U>"#;
+        let (data, report) = typed(&transfer(body));
+        assert_eq!(report.unknown_fields, ["T.Person.Extra"]);
+        assert_eq!(value(&data, "T.Person", "Extra", 0), wbvector::FieldValue::Text("1".into()));
+        assert_eq!(report.unknown_classes, ["T.Stranger"]);
+        assert_eq!(
+            column(&data, "T.Stranger"),
+            [("TID".to_string(), wbvector::FieldType::Text), ("V".to_string(), wbvector::FieldType::Text)]
+        );
+        assert!(report.missing_models.contains(&"Z".to_string()));
+        assert_eq!(value(&data, "U.Other", "V", 0), wbvector::FieldValue::Text("2".into()));
+    }
+
+    #[test]
+    fn xtf_import_with_models_names_a_type_no_model_defines() {
+        let broken = MODEL.replace("Age : Count;", "Age : Counts;");
+        let files = vec![("m.ili".to_string(), broken.into_bytes())];
+        let e = import_interlis_gpkg_bytes(transfer(PEOPLE).as_bytes(), None, &files).unwrap_err().to_string();
+        assert!(e.contains("Counts") && e.contains("Person.Age"), "{e}");
+        let cut = vec![("m.ili".to_string(), MODEL.as_bytes()[..MODEL.len() - 9].to_vec())];
+        assert!(
+            import_interlis_gpkg_bytes(transfer(PEOPLE).as_bytes(), None, &cut)
+                .unwrap_err()
+                .to_string()
+                .contains("m.ili: INTERLIS model: line")
+        );
+    }
+
+    #[test]
+    fn xtf_import_with_models_keeps_structured_references_as_json_columns() {
+        let body = r#"<M.T BID="b"><M.T.Parcel TID="p1"/><M.T.Person TID="a"><Age>3</Age><parcel REF="p1" BID="b"/></M.T.Person>
+            <M.T.Person TID="c"><parcel REF="p1"/></M.T.Person></M.T>"#;
+        let (data, report) = typed(&transfer(body));
+        assert!(column(&data, "T.Person").contains(&("parcel".to_string(), wbvector::FieldType::Json)));
+        assert_eq!(value(&data, "T.Person", "parcel", 1), wbvector::FieldValue::Text(r#""p1""#.into()));
+        assert!(report.text_columns.iter().any(|c| c.column == "parcel" && c.expected == "text"));
+    }
+
+    /// Without models the tables are those of a conversion, in memory and from a file.
+    #[cfg(not(target_family = "wasm"))]
+    #[test]
+    fn xtf_import_without_models_is_what_it_was() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = |name: &str| dir.path().join(name).to_str().unwrap().to_string();
+        std::fs::write(path("a.xtf"), transfer(PEOPLE)).unwrap();
+        std::fs::write(path("m.ili"), MODEL).unwrap();
+        let plain = import_interlis_gpkg(&path("a.xtf"), &path("plain.gpkg"), None, &[]).unwrap();
+        assert_eq!((plain.empty_tables, plain.text_columns.len(), plain.missing_models.len()), (0, 0, 0));
+        let with = import_interlis_gpkg(&path("a.xtf"), &path("with.gpkg"), None, &[path("m.ili")]).unwrap();
+        assert_eq!(with.empty_tables, 1);
+        let open = |name: &str| crate::open_vector(&path(name), &Default::default()).unwrap();
+        assert!(
+            open("plain.gpkg").layers.iter().filter(|l| !l.name.contains("__")).all(|l| l
+                .schema
+                .fields()
+                .iter()
+                .all(|f| matches!(f.field_type, wbvector::FieldType::Text | wbvector::FieldType::Json)))
+        );
+        assert_eq!(open("with.gpkg").layers.len(), open("plain.gpkg").layers.len() + 1);
+        // A directory of models gives the same as the file; one that is not there is an error and writes nothing.
+        let from_directory =
+            import_interlis_gpkg(&path("a.xtf"), &path("dir.gpkg"), None, &[dir.path().to_str().unwrap().to_string()]).unwrap();
+        assert_eq!(from_directory, with);
+        assert!(import_interlis_gpkg(&path("a.xtf"), &path("none.gpkg"), None, &[path("nothing.ili")]).is_err());
+        assert!(!dir.path().join("none.gpkg").exists());
     }
 }
