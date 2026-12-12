@@ -749,6 +749,12 @@ fn add_object(
     if let Some(tid) = object.attr("TID") {
         values.push((layer.field("TID", false), tid.to_string(), false));
     }
+    for name in attributes.keys() {
+        let column = attribute_column(name);
+        if column != *name && attributes.keys().any(|k| k.eq_ignore_ascii_case(&column)) {
+            return Err(invalid(format!("the attribute {name} is written to the column {column}, which another attribute has")));
+        }
+    }
     for (name, value) in attributes {
         let name = attribute_column(&name);
         match value {
@@ -1410,6 +1416,18 @@ mod tests {
         let err = read(file.to_str().unwrap()).unwrap_err();
         std::fs::remove_file(&file).unwrap();
         assert!(matches!(err, Error::InvalidData(_)), "expected InvalidData, got {err:?}");
+    }
+
+    #[test]
+    fn xtf_an_attribute_named_tid_keeps_the_identifier_and_never_merges_with_another_column() {
+        let wrap = |o: &str| {
+            format!(r#"<TRANSFER xmlns="http://www.interlis.ch/INTERLIS2.3"><DATASECTION><M.T BID="b">{o}</M.T></DATASECTION></TRANSFER>"#)
+        };
+        let layers = parse(wrap(r#"<M.T.A TID="abc"><TID>42</TID></M.T.A>"#).as_bytes()).unwrap();
+        let names: Vec<&str> = layers[0].schema.fields().iter().map(|f| f.name.as_str()).collect();
+        assert_eq!(names, ["TID", "TID_1"]);
+        let e = parse(wrap(r#"<M.T.A TID="abc"><TID>1</TID><TID_1>2</TID_1></M.T.A>"#).as_bytes()).err().unwrap().to_string();
+        assert!(e.contains("TID_1"), "{e}");
     }
 
     #[test]

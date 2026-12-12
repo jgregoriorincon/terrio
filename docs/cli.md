@@ -4005,8 +4005,9 @@ error. `--epsg` sets the CRS of the geometries, without reprojecting. The output
 when the import succeeds, and a pending write-ahead log or hot journal beside it is refused;
 memory grows with the number of objects. The driver allow-list applies to the input, as in `convert`;
 it does not cover the `--models` paths, which are read as given, so a model path is as trusted as
-any other path the command is given. A model attribute named `TID` is written to the column `TID_1`,
-as `TID` is the identifier of the object.
+any other path the command is given. An attribute named `TID` in the file is written to the column
+`TID_1`, with or without `--models`, as `TID` is the identifier of the object; an object that also has
+an attribute named `TID_1` is an error.
 As with `convert`, an attribute named `fid`, the key
 column, is an error.
 
