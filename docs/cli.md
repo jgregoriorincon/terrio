@@ -4026,6 +4026,12 @@ INTERLIS 2.3 models. Without it the output is the same as before.
   text and the report lists it with an example (`text_columns`): integers must fit 64 bits, a real
   must come back digit for digit from a double, a boolean is `true` or `false`, a date is a valid
   `YYYY-MM-DD` of the years 1582 to 2999 of the manual.
+- A date and time is written as the file has it, such as `2020-01-15T17:03:31.892`: an XTF
+  carries no time zone, so terrio neither adds a `Z` nor converts to UTC. ili2gpkg converts from
+  the local zone and writes `Z`, so the same moment differs by the offset between the two tools.
+- A column that is text because of a misfit (`text_columns`) is not the type of the same column
+  in a delivery without one, so appending that delivery to an earlier typed GeoPackage with
+  `ogr2ogr -append` fails. Cast the column, or type the earlier one the same way.
 - A field the model lacks is kept as text (`unknown_fields`). A class it does not define is a table
   as without models (`unknown_classes`).
 - A model the file names but `--models` lacks is in `missing_models`, and its classes are imported
