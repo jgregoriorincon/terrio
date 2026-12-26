@@ -215,6 +215,9 @@ fn schema(files: &[(String, Vec<u8>)], header: &[String], empty: bool, epsg: Opt
         // The structures outside a topic are handled as those of a topic with no name, the last: the classes of the other
         // topics that use them have named their tables by then.
         let owned;
+        if catalog.models[at].classes.iter().any(|c| c.extends.is_some()) {
+            return Err(unsupported("a structure outside a topic in an inheritance"));
+        }
         let model = if catalog.models[at].classes.is_empty() {
             &catalog.models[at]
         } else {
@@ -452,6 +455,10 @@ fn check_table(table: &str) -> Result<()> {
 /// The name of the table of a class: where it is taken, the model and the topic go before it.
 fn table_name(model: &str, topic: &str, of: &str, used: &mut TakenNames) -> Result<String> {
     let mut table = if topic.is_empty() { names::model_table(of)? } else { names::table(topic, of)? };
+    // `ili2gpkg` writes `a` before the name of a table of the model that is a reserved word; the SQL is not quoted here either.
+    if topic.is_empty() && RESERVED.split_ascii_whitespace().any(|w| w == table) {
+        return Err(unsupported(format_args!("the table name '{table}', which would be changed")));
+    }
     if used.tables.contains(&table) {
         if topic.is_empty() {
             return Err(unsupported(format_args!("a structure outside a topic whose table name repeats ({of})")));
@@ -636,6 +643,9 @@ fn class_table(
             }
             None => column_type(catalog, at, attribute, &path, interlis_unqualified, &mut mandatory)?,
         };
+        if topic.name.is_empty() && matches!(kind, ColumnKind::Enumeration { .. }) {
+            return Err(unsupported(format_args!("an enumeration in a structure outside a topic ({path})")));
+        }
         // Columns of merged subclasses must be nullable so rows of the base or sibling classes fit in the shared table.
         let null = if mandatory && plan.descends(root, owner_at) { "NOT NULL" } else { "NULL" };
         declarations.push_str(&format!("\n  ,{column} {sql_type} {null}"));
@@ -919,8 +929,19 @@ mod tests {
         let both = "STRUCTURE Est = e1 : TEXT*5; END Est; TOPIC T = STRUCTURE Est = e2 : TEXT*5; END Est; CLASS C = a : Est; END C; END T;";
         let schema = Db::new(import_model("", both).unwrap()).unwrap().schema().unwrap();
         assert!(["est", "t_est"].iter().all(|n| schema.iter().any(|(_, t, ..)| t == n)));
-        // Not written yet: a class outside a topic, and an enumeration in a structure outside a topic.
-        for body in ["CLASS C = x : TEXT; END C;", "STRUCTURE Est = e : (a, b); END Est; TOPIC T = CLASS C = a : Est; END C; END T;"] {
+        // A domain of the topic with the same name is the type, not the structure: no column is written for the structure.
+        let hidden = "STRUCTURE Est = x : TEXT; END Est; TOPIC T = DOMAIN Est = (a, b); CLASS C = value : Est; END C; END T;";
+        let schema = Db::new(import_model("", hidden).unwrap()).unwrap().schema().unwrap();
+        assert!(!schema.iter().find(|(_, n, ..)| n == "est").unwrap().4.contains("t_c_value"));
+        // Not written yet: a class outside a topic, an enumeration (written in it, or named) and an inheritance in the structures
+        // outside a topic, and a table name that is an SQL keyword.
+        for body in [
+            "CLASS C = x : TEXT; END C;",
+            "STRUCTURE Est = e : (a, b); END Est; TOPIC T = CLASS C = a : Est; END C; END T;",
+            "DOMAIN D = (a, b); STRUCTURE Est = e : D; END Est; TOPIC T = CLASS C = a : Est; END C; END T;",
+            "STRUCTURE A = x : TEXT; END A; STRUCTURE B EXTENDS A = y : TEXT; END B; TOPIC T = CLASS C = a : B; END C; END T;",
+            "STRUCTURE Order = x : TEXT; END Order; TOPIC T = CLASS C = a : Order; END C; END T;",
+        ] {
             let e = import_model("", body).err().unwrap().to_string();
             assert!(e.contains("not supported yet"), "{body}: {e}");
         }

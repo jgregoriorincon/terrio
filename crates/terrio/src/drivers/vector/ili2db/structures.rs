@@ -7,7 +7,7 @@
 
 use super::associations::Key;
 use super::inheritance::Plan;
-use super::{Result, names, unsupported};
+use super::{Result, names};
 use crate::Error;
 use crate::drivers::vector::ili::{Attribute, Class, Model, Topic, Type};
 
@@ -47,6 +47,10 @@ pub(super) fn outside_of(model: &Model, topic: &Topic, attribute: &Attribute) ->
     }
     let name = named(attribute)?;
     let local = name.strip_prefix(&format!("{}.", model.name)).unwrap_or(name);
+    // A domain of the topic with the same name, written plain, is the one the name stands for.
+    if local == name && topic.domains.iter().any(|d| d.name == local) {
+        return None;
+    }
     model.classes.iter().position(|c| c.is_structure && c.name == local)
 }
 
@@ -63,9 +67,6 @@ pub(super) fn keys(model: &Model, topic: &Topic, plan: &Plan, named: &[String], 
         for attribute in class.attributes.iter().filter(|a| !a.transient) {
             let local = target(topic, model_name, attribute);
             let Some(structure) = local.or_else(|| outside_of(model, topic, attribute)) else { continue };
-            if local.is_none() && (model.classes[structure].extends.is_some() || model.classes.iter().any(|c| c.extends.is_some())) {
-                return Err(unsupported(format_args!("a structure outside a topic in an inheritance ({})", model.classes[structure].name)));
-            }
             let structures = if local.is_some() { plan.tables_holding(structure) } else { vec![structure] };
             for k in structures {
                 for j in plan.tables_holding(i) {
