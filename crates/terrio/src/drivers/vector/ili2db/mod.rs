@@ -191,8 +191,8 @@ fn schema(files: &[(String, Vec<u8>)], header: &[String], empty: bool, epsg: Opt
         sources.push((name, file_name, content));
     }
     for &at in &mains {
-        if !catalog.models[at].classes.is_empty() {
-            return Err(unsupported("classes and structures outside a topic"));
+        if catalog.models[at].classes.iter().any(|c| !c.is_structure) {
+            return Err(unsupported("classes outside a topic"));
         }
     }
     let mut names: HashSet<String> = system::taken_names().collect();
@@ -212,7 +212,17 @@ fn schema(files: &[(String, Vec<u8>)], header: &[String], empty: bool, epsg: Opt
     let mut deferred = Vec::new();
     let mut ili_names: HashSet<String> = HashSet::new();
     for &at in &mains {
-        let model = &catalog.models[at];
+        // The structures outside a topic are handled as those of a topic with no name, the last: the classes of the other
+        // topics that use them have named their tables by then.
+        let owned;
+        let model = if catalog.models[at].classes.is_empty() {
+            &catalog.models[at]
+        } else {
+            let mut with = catalog.models[at].clone();
+            with.topics.push(Topic { name: String::new(), classes: with.classes.clone(), ..Topic::default() });
+            owned = with;
+            &owned
+        };
         for domain in &model.domains {
             let scope = Scope { model, topic: None };
             let name = names::model_table(&domain.name)?;
@@ -222,6 +232,7 @@ fn schema(files: &[(String, Vec<u8>)], header: &[String], empty: bool, epsg: Opt
             }
         }
         let referenced = associations::referenced(model)?;
+        let mut outside: Vec<Vec<associations::Key>> = (0..model.classes.len()).map(|_| Vec::new()).collect();
         // By topic and class, the table that holds its objects: the associations of a later topic refer to it.
         let mut roots: Vec<Vec<Option<String>>> = Vec::new();
         for (t, topic) in model.topics.iter().enumerate() {
@@ -249,10 +260,15 @@ fn schema(files: &[(String, Vec<u8>)], header: &[String], empty: bool, epsg: Opt
             }
             roots.push((0..named.len()).map(|i| (plan.kinds[i] != Kind::Sub).then(|| plan.table_of(i, &named))).collect());
             let mut layout = associations::layout(model, t, &plan, &roots)?;
-            for (k, own) in structures::keys(topic, &model.name, &plan, &named)?.into_iter().enumerate() {
+            for (k, own) in structures::keys(model, topic, &plan, &named, &mut outside)?.into_iter().enumerate() {
                 layout.keys[k].extend(own);
             }
-            let ili = |i: usize| format!("{}.{}.{}", model.name, topic.name, topic.classes[i].name);
+            if topic.name.is_empty() {
+                for (k, own) in outside.drain(..).enumerate() {
+                    layout.keys[k].extend(own);
+                }
+            }
+            let ili = |i: usize| names::ili(&model.name, &topic.name, &topic.classes[i].name);
             for (i, name) in named.iter().enumerate() {
                 let qualified = ili(i);
                 if !ili_names.insert(qualified.clone()) {
@@ -435,8 +451,11 @@ fn check_table(table: &str) -> Result<()> {
 
 /// The name of the table of a class: where it is taken, the model and the topic go before it.
 fn table_name(model: &str, topic: &str, of: &str, used: &mut TakenNames) -> Result<String> {
-    let mut table = names::table(topic, of)?;
+    let mut table = if topic.is_empty() { names::model_table(of)? } else { names::table(topic, of)? };
     if used.tables.contains(&table) {
+        if topic.is_empty() {
+            return Err(unsupported(format_args!("a structure outside a topic whose table name repeats ({of})")));
+        }
         table = names::table_of_model(model, topic, of)?;
         // A third class is numbered unless its name is cut in half, which `ili2gpkg` does not return from.
         if used.tables.contains(&table) {
@@ -541,6 +560,9 @@ fn class_table(
             return Err(unsupported(format_args!("an attribute that extends another ({path})")));
         }
         if let Type::Enumeration(e) = &attribute.ty {
+            if topic.name.is_empty() {
+                return Err(unsupported(format_args!("an enumeration in a structure outside a topic ({path})")));
+            }
             let name = names::enumeration_table(&topic.name, of, &attribute.name)?;
             check_table(&name)?;
             ili::check_elements(&e.elements).map_err(|m| Error::InvalidData(format!("INTERLIS model: the attribute {path}: {m}")))?;
@@ -552,7 +574,8 @@ fn class_table(
             continue;
         }
         // An attribute typed by a structure is a column of the structure's table, not of this one.
-        if structures::target(at.topic.expect("a class of a topic"), model, attribute).is_some() {
+        let topic_of = at.topic.expect("a class of a topic");
+        if structures::target(topic_of, model, attribute).is_some() || structures::outside_of(at.model, topic_of, attribute).is_some() {
             continue;
         }
         if structure && attribute.name.eq_ignore_ascii_case("t_seq") {
@@ -561,11 +584,11 @@ fn class_table(
         let geometry = geometry_column(catalog, at, attribute, &path, epsg)?;
         let mut mandatory = attribute.mandatory || (geometry.is_some() && catalog.mandatory_domain(at, &attribute.ty));
         let subtype = group.merged.contains(&owner_at).then(|| tables[owner_at].clone());
-        let owner = format!("{model}.{}.{of}", topic.name);
+        let owner = names::ili(model, &topic.name, of);
         if let Some(geometry) = geometry.clone().filter(|_| has_geometry) {
             let name = names::side_table(&table, &attribute.name)?;
             check_table(&name)?;
-            let (ili, root_ili) = (format!("{owner}.{}", attribute.name), format!("{model}.{}.{}", topic.name, classes[root].name));
+            let (ili, root_ili) = (format!("{owner}.{}", attribute.name), names::ili(model, &topic.name, &classes[root].name));
             let side_key = names::key_table(&name)?;
             let id_key = names::first_free(&format!("{side_key}_T_Id_fkey"), &mut used.keys);
             let basket_key = names::first_free(&format!("{side_key}_T_basket_fkey"), &mut used.keys);
@@ -876,6 +899,31 @@ mod tests {
     fn import_model(imports: &str, body: &str) -> Result<Vec<u8>> {
         let ili = format!("INTERLIS 2.3; MODEL M (en) AT \"u\" VERSION \"1\" = {imports} {body} END M.");
         Ok(import_interlis_ili2db_bytes(EMPTY.as_bytes(), None, &[("m.ili".into(), ili.into_bytes())])?.0)
+    }
+
+    #[test]
+    fn ili2db_writes_a_structure_outside_a_topic_as_ili2gpkg() {
+        let body = "STRUCTURE Est = e1 : TEXT*5; END Est; TOPIC T = CLASS C = a : BAG {0..*} OF Est; b : LIST {0..*} OF Est; END C; END T;";
+        let bytes = import_model("", body).unwrap();
+        let schema = Db::new(bytes.clone()).unwrap().schema().unwrap();
+        let sql = |name: &str| schema.iter().find(|(_, n, ..)| n == name).map(|r| r.4.clone()).unwrap();
+        // The statement `ili2gpkg` 5.3.1 writes: no topic in the name, a column for each attribute that holds it.
+        assert_eq!(
+            sql("est"),
+            "CREATE TABLE est (\n  T_Id INTEGER NOT NULL PRIMARY KEY\n  ,T_basket INTEGER NOT NULL CONSTRAINT est_T_basket_fkey REFERENCES \
+             T_ILI2DB_BASKET DEFERRABLE INITIALLY DEFERRED\n  ,T_Seq INTEGER NULL\n  ,e1 TEXT(5) NULL\n  ,t_c_a INTEGER NULL CONSTRAINT \
+             est_t_c_a_fkey REFERENCES t_c DEFERRABLE INITIALLY DEFERRED\n  ,t_c_b INTEGER NULL CONSTRAINT est_t_c_b_fkey REFERENCES t_c \
+             DEFERRABLE INITIALLY DEFERRED\n)"
+        );
+        // A structure of the topic with the same name takes the topic.
+        let both = "STRUCTURE Est = e1 : TEXT*5; END Est; TOPIC T = STRUCTURE Est = e2 : TEXT*5; END Est; CLASS C = a : Est; END C; END T;";
+        let schema = Db::new(import_model("", both).unwrap()).unwrap().schema().unwrap();
+        assert!(["est", "t_est"].iter().all(|n| schema.iter().any(|(_, t, ..)| t == n)));
+        // Not written yet: a class outside a topic, and an enumeration in a structure outside a topic.
+        for body in ["CLASS C = x : TEXT; END C;", "STRUCTURE Est = e : (a, b); END Est; TOPIC T = CLASS C = a : Est; END C; END T;"] {
+            let e = import_model("", body).err().unwrap().to_string();
+            assert!(e.contains("not supported yet"), "{body}: {e}");
+        }
     }
 
     #[test]
