@@ -941,6 +941,7 @@ mod tests {
             "DOMAIN D = (a, b); STRUCTURE Est = e : D; END Est; TOPIC T = CLASS C = a : Est; END C; END T;",
             "STRUCTURE A = x : TEXT; END A; STRUCTURE B EXTENDS A = y : TEXT; END B; TOPIC T = CLASS C = a : B; END C; END T;",
             "STRUCTURE Order = x : TEXT; END Order; TOPIC T = CLASS C = a : Order; END C; END T;",
+            "STRUCTURE Est = x : TEXT; END Est; TOPIC T = CLASS Est = x : TEXT; END Est; CLASS C = a : Est; END C; END T;",
         ] {
             let e = import_model("", body).err().unwrap().to_string();
             assert!(e.contains("not supported yet"), "{body}: {e}");

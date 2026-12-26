@@ -47,8 +47,8 @@ pub(super) fn outside_of(model: &Model, topic: &Topic, attribute: &Attribute) ->
     }
     let name = named(attribute)?;
     let local = name.strip_prefix(&format!("{}.", model.name)).unwrap_or(name);
-    // A domain of the topic with the same name, written plain, is the one the name stands for.
-    if local == name && topic.domains.iter().any(|d| d.name == local) {
+    // A domain or a class of the topic with the same name, written plain, is the one the name stands for.
+    if local == name && (topic.domains.iter().any(|d| d.name == local) || topic.classes.iter().any(|c| c.name == local)) {
         return None;
     }
     model.classes.iter().position(|c| c.is_structure && c.name == local)
