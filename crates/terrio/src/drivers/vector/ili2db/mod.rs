@@ -581,8 +581,7 @@ fn class_table(
             continue;
         }
         // An attribute typed by a structure is a column of the structure's table, not of this one.
-        let topic_of = at.topic.expect("a class of a topic");
-        if structures::target(topic_of, model, attribute).is_some() || structures::outside_of(at.model, topic_of, attribute).is_some() {
+        if structures::target(topic, model, attribute).is_some() || structures::outside_of(at.model, topic, attribute).is_some() {
             continue;
         }
         if structure && attribute.name.eq_ignore_ascii_case("t_seq") {
@@ -925,20 +924,32 @@ mod tests {
              est_t_c_a_fkey REFERENCES t_c DEFERRABLE INITIALLY DEFERRED\n  ,t_c_b INTEGER NULL CONSTRAINT est_t_c_b_fkey REFERENCES t_c \
              DEFERRABLE INITIALLY DEFERRED\n)"
         );
-        // A structure of the topic with the same name takes the topic.
-        let both = "STRUCTURE Est = e1 : TEXT*5; END Est; TOPIC T = STRUCTURE Est = e2 : TEXT*5; END Est; CLASS C = a : Est; END C; END T;";
+        // A structure of the topic with the same name takes the topic and hides plain references; `M.Est` names the model's.
+        let both = "STRUCTURE Est = e1 : TEXT*5; END Est; TOPIC T = STRUCTURE Est = e2 : TEXT*5; END Est; CLASS C = a : Est; b : M.Est; END C; END T;";
         let schema = Db::new(import_model("", both).unwrap()).unwrap().schema().unwrap();
-        assert!(["est", "t_est"].iter().all(|n| schema.iter().any(|(_, t, ..)| t == n)));
-        // A domain of the topic with the same name is the type, not the structure: no column is written for the structure.
-        let hidden = "STRUCTURE Est = x : TEXT; END Est; TOPIC T = DOMAIN Est = (a, b); CLASS C = value : Est; END C; END T;";
+        let sql_of = |name: &str| schema.iter().find(|(_, t, ..)| t == name).map(|r| r.4.clone()).unwrap();
+        assert!(sql_of("t_est").contains(",t_c_a INTEGER NULL") && !sql_of("t_est").contains(",t_c_b "));
+        assert!(sql_of("est").contains(",t_c_b INTEGER NULL") && !sql_of("est").contains(",t_c_a "));
+        // A domain of the topic with the same name is the type, not the structure: no column is written for the structure, while `M.Est` still names it.
+        let hidden =
+            "STRUCTURE Est = x : TEXT; END Est; TOPIC T = DOMAIN Est = (a, b); CLASS C = value : Est; other : M.Est; END C; END T;";
         let schema = Db::new(import_model("", hidden).unwrap()).unwrap().schema().unwrap();
-        assert!(!schema.iter().find(|(_, n, ..)| n == "est").unwrap().4.contains("t_c_value"));
+        let sql_of = |name: &str| schema.iter().find(|(_, t, ..)| t == name).map(|r| r.4.clone()).unwrap();
+        assert!(sql_of("t_c").contains(",avalue TEXT(255) NULL") && !sql_of("t_c").contains(",other "));
+        assert!(sql_of("est").contains(",t_c_other INTEGER NULL") && !sql_of("est").contains("t_c_value"));
+        // A structure outside a topic holding another structure outside a topic.
+        let nested = "STRUCTURE Leaf = x : TEXT*5; END Leaf; STRUCTURE Holder = leaf : Leaf; END Holder; TOPIC T = CLASS C = h : Holder; END C; END T;";
+        let schema = Db::new(import_model("", nested).unwrap()).unwrap().schema().unwrap();
+        let sql_of = |name: &str| schema.iter().find(|(_, t, ..)| t == name).map(|r| r.4.clone()).unwrap();
+        assert!(sql_of("leaf").contains(",holder_leaf INTEGER NULL CONSTRAINT leaf_holder_leaf_fkey REFERENCES holder"));
+        assert!(sql_of("holder").contains(",t_c_h INTEGER NULL CONSTRAINT holder_t_c_h_fkey REFERENCES t_c"));
         // Not written yet: a class outside a topic, an enumeration (written in it, or named) and an inheritance in the structures
         // outside a topic, and a table name that is an SQL keyword.
         for body in [
             "CLASS C = x : TEXT; END C;",
             "STRUCTURE Est = e : (a, b); END Est; TOPIC T = CLASS C = a : Est; END C; END T;",
             "DOMAIN D = (a, b); STRUCTURE Est = e : D; END Est; TOPIC T = CLASS C = a : Est; END C; END T;",
+            "STRUCTURE A = x : TEXT; END A; STRUCTURE B EXTENDS A = y : TEXT; END B; TOPIC T = CLASS C = x : TEXT; END C; END T;",
             "STRUCTURE A = x : TEXT; END A; STRUCTURE B EXTENDS A = y : TEXT; END B; TOPIC T = CLASS C = a : B; END C; END T;",
             "STRUCTURE Order = x : TEXT; END Order; TOPIC T = CLASS C = a : Order; END C; END T;",
             "STRUCTURE Est = x : TEXT; END Est; TOPIC T = CLASS Est = x : TEXT; END Est; CLASS C = a : Est; END C; END T;",
@@ -946,6 +957,18 @@ mod tests {
             let e = import_model("", body).err().unwrap().to_string();
             assert!(e.contains("not supported yet"), "{body}: {e}");
         }
+        // Two models in the header with the same model-level structure table name are refused.
+        let repeated_xtf = r#"<TRANSFER xmlns="http://www.interlis.ch/INTERLIS2.3"><HEADERSECTION VERSION="2.3" SENDER="s"><MODELS><MODEL NAME="A" VERSION="1" URI="u"/><MODEL NAME="B" VERSION="1" URI="u"/></MODELS></HEADERSECTION><DATASECTION><A.T BID="b"/></DATASECTION></TRANSFER>"#;
+        let model_a = (
+            "A.ili".into(),
+            b"INTERLIS 2.3; MODEL A (en) AT \"u\" VERSION \"1\" = STRUCTURE Est = x : TEXT; END Est; TOPIC T = END T; END A.".to_vec(),
+        );
+        let model_b = (
+            "B.ili".into(),
+            b"INTERLIS 2.3; MODEL B (en) AT \"u\" VERSION \"1\" = STRUCTURE Est = y : TEXT; END Est; TOPIC U = END U; END B.".to_vec(),
+        );
+        let e = import_interlis_ili2db_bytes(repeated_xtf.as_bytes(), None, &[model_a, model_b]).err().unwrap().to_string();
+        assert!(e.contains("not supported yet"), "repeated model-level structure: {e}");
     }
 
     #[test]
