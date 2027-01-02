@@ -233,9 +233,9 @@ impl Code {
         }
         let mut code = Self { counts: [0; MAX_CODEWORD + 1], sorted: [0; 288], longest: 1, complete: true };
         let (mut at, mut used) = (0, 0u32);
-        for len in 1..=MAX_CODEWORD {
-            let [a, b] = halves[len];
-            halves[len] = [at, at + a];
+        for (len, half) in halves.iter_mut().enumerate().skip(1) {
+            let [a, b] = *half;
+            *half = [at, at + a];
             at += a + b;
             code.counts[len] = a + b;
             used += u32::from(a + b) << (MAX_CODEWORD - len);
