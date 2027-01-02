@@ -359,7 +359,8 @@ fn role_tables(
     Ok(tables)
 }
 
-/// The name of the `T_Seq` column that follows the column of an `ORDERED` role. What `ili2gpkg` does when the table has that name
+/// The name of the `T_Seq` column of an `ORDERED` role, after the column it follows: that of the role or, when the association is
+/// embedded, that of the other role. What `ili2gpkg` does when the table has that name
 /// already, or when it is too long, was not seen.
 pub(super) fn sequence_column(column: &str, of: &str, seen: &mut HashSet<String>) -> Result<String> {
     let name = format!("{column}_T_Seq");

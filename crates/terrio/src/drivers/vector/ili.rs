@@ -137,7 +137,8 @@ pub(crate) struct Attribute {
 pub(crate) struct Association {
     /// The name given, or the names of the roles one after another (manual 2.7.1).
     pub name: String,
-    /// `(OID)` or `OID AS`: the association has identifiers of its own, so it is not embedded.
+    /// `(OID)` or `OID AS`: the association has identifiers of its own, so the plain import does not embed it (manual 3.3.9). The
+    /// layout of `ili2gpkg` embeds it all the same and ignores the identifier.
     pub has_oid: bool,
     /// `(ABSTRACT)`.
     pub is_abstract: bool,

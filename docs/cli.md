@@ -4617,7 +4617,8 @@ a role points to has a table too. An association with two roles, no attributes a
 is a column of the table of the class on the other side that refers to the class of the role; any other association
 has a table with one `NOT NULL` column per role and its attributes, and a `UNIQUE` column when it has attributes and
 one role admits several objects. An `ORDERED` role of an association with a table adds a `<role>_T_Seq` column after its own; in
-an embedded one, only the role of the class that holds the column does. `OID AS INTERLIS.UUIDOID` or `INTERLIS.STANDARDOID` adds a
+an embedded one, only the role of the class that holds the column does, and the name comes from that column, which is the one of the
+other role (`<other role>_T_Seq`). `OID AS INTERLIS.UUIDOID` or `INTERLIS.STANDARDOID` adds a
 `T_Ili_Tid` column to the table of the association, and is ignored when the association is embedded. An association that `EXTENDS` one
 with a table is written in that table, with a `T_Type` column, and one that adds attributes to an embedded association gives that one a
 table. A structure has a table with a `T_Seq` column (named without a topic prefix when
