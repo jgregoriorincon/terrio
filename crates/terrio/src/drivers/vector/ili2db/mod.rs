@@ -904,6 +904,7 @@ fn class_table(
                 let null = if embedded.not_null { "NOT NULL" } else { "NULL" };
                 let declared =
                     format!("{column} INTEGER {null} CONSTRAINT {constraint} REFERENCES {} DEFERRABLE INITIALLY DEFERRED", embedded.target);
+                debug_assert!(!(embedded.first && embedded.ordered), "a leading column has no `T_Seq` column");
                 // A leading column is the first of the table: the others are one position further.
                 let position = if embedded.first {
                     leading.push_str(&format!("{declared}\n  ,"));
@@ -2432,6 +2433,7 @@ mod tests {
             (format!("{embedded} ASSOCIATION q EXTENDS ab = OID AS INTERLIS.UUIDOID; END q;"), "an abstract or OID one"),
             (format!("STRUCTURE S = s : TEXT*3; END S; {table} ASSOCIATION q EXTENDS ab = x : S; END q;"), "a structure in an association"),
             (format!("{table} ASSOCIATION q EXTENDS ab = y : MANDATORY TEXT*3; END q;"), "a MANDATORY attribute"),
+            (format!("{table} ASSOCIATION q EXTENDS ab = ra (EXTENDED) -- {{1..1}} A; END q;"), "changes the cardinality"),
             (format!("ASSOCIATION q EXTENDS ab = y : TEXT*3; END q; {table}"), "declared before the one it extends"),
             (
                 format!("{table} ASSOCIATION s EXTENDS q = z : TEXT*3; END s; ASSOCIATION q EXTENDS ab = y : TEXT*3; END q;"),
@@ -2451,6 +2453,12 @@ mod tests {
         ] {
             let e = import(&format!("{ab} {body}")).err().unwrap_or_else(|| panic!("{body}")).to_string();
             assert!(e.contains("not supported yet") && e.contains(what), "{body}: {e}");
+        }
+        // The same cardinality, or none, which is inherited, is accepted.
+        let one = "ASSOCIATION ab = ra -- {1} A; rb -- {0..*} B; END ab;";
+        for role in ["ra (EXTENDED) -- {1} A;", "ra (EXTENDED) -- A;"] {
+            let (bytes, _) = import(&format!("{ab} {one} ASSOCIATION q EXTENDS ab = {role} y : TEXT*3; END q;")).unwrap();
+            assert!(statement(&bytes, "t_ab").contains(",ra INTEGER NOT NULL"), "{role}");
         }
         for (body, what) in [
             ("ra (EXTENDED) -- {2..1} A;", "cardinality"),

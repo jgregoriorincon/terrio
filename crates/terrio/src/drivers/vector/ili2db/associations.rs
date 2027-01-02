@@ -237,7 +237,16 @@ pub(super) fn layout(model: &Model, at: usize, plan: &Plan, roots: &[Vec<Option<
                     k.is_some_and(|k| role_tables(model, at, plan, association, role, roots, outside).is_ok_and(|t| t == targets[k]));
                 if !same || role.ordered {
                     return Err(unsupported(format_args!(
-                        "an association that extends another with a role that points to other tables ({name})"
+                        "an association that extends another with a role that is ORDERED or points to other tables ({name})"
+                    )));
+                }
+                // The column follows the role of the base: what `ili2gpkg` does with another cardinality was not seen. One that is not
+                // written is inherited.
+                let narrowed = |b: &Role| role.stated && (role.min, role.max) != (b.min, b.max);
+                if k.is_some_and(|k| narrowed(&topic.associations[root].roles[k])) {
+                    return Err(unsupported(format_args!(
+                        "an association that extends another and changes the cardinality of a role ({name}.{})",
+                        role.name
                     )));
                 }
             }
