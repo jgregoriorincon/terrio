@@ -558,6 +558,7 @@ fn build(
             for (j, association) in topic.associations.iter().enumerate() {
                 let (parent, kind) = match &layout.places[j] {
                     associations::Place::Extension { base } => (Some(base.clone()), "embedded"),
+                    associations::Place::Merged { base, .. } => (Some(base.clone()), "superClass"),
                     associations::Place::Embedded => (None, "embedded"),
                     associations::Place::Own { .. } => (None, "newClass"),
                 };
@@ -612,7 +613,23 @@ fn build(
                     }
                     Step::Association(j) if matches!(layout.places[j], associations::Place::Own { .. }) => {
                         let (association, name) = (&topic.associations[j], association_names[j].clone());
-                        associations::table(&catalog, scope, association, &layout.places[j], name, unqualified, &mut used)?
+                        let extensions: Vec<(&ili::Association, String)> = (j + 1..topic.associations.len())
+                            .filter(|&k| matches!(&layout.places[k], associations::Place::Merged { root, .. } if *root == j))
+                            .map(|k| (&topic.associations[k], association_names[k].clone()))
+                            .collect();
+                        let (table, own) = associations::table(
+                            &catalog,
+                            scope,
+                            (association, &extensions),
+                            &layout.places[j],
+                            name,
+                            unqualified,
+                            &mut used,
+                        )?;
+                        let own: Vec<_> = own.into_iter().filter(|e| !enums.iter().any(|x: &EnumTable| x.ili == e.ili)).collect();
+                        deferred.extend(enums.len()..enums.len() + own.len());
+                        enums.extend(own);
+                        table
                     }
                     _ => continue,
                 };
@@ -895,7 +912,15 @@ fn class_table(
                 } else {
                     declarations.push_str(&format!("\n  ,{declared}"));
                     width += 1;
-                    width - 1
+                    let position = width - 1;
+                    // An ordered role keeps the order of the objects in a column that follows the reference.
+                    if embedded.ordered {
+                        let seq = format!("{column}_T_Seq");
+                        seen.insert(seq.to_ascii_lowercase());
+                        declarations.push_str(&format!("\n  ,{seq} INTEGER NULL"));
+                        width += 1;
+                    }
+                    position
                 };
                 firsts.push(embedded.first);
                 foreign_keys.push(ForeignKey {
@@ -1015,7 +1040,7 @@ fn class_table(
                 display_name: None,
                 columns: vec![column],
                 types: None,
-                oid: false,
+                oid: None,
                 kind: "",
                 foreign_keys: Vec::new(),
                 lead: 0,
@@ -1118,7 +1143,7 @@ fn class_table(
             display_name,
             columns,
             types,
-            oid: uuid,
+            oid: uuid.then_some("INTERLIS.UUIDOID"),
             kind: if class.is_structure { "STRUCTURE" } else { "CLASS" },
             foreign_keys,
             lead: leads,
@@ -2329,13 +2354,59 @@ mod tests {
         .unwrap();
         assert!(e.to_string().contains("EXTERNAL"), "{e}");
         for body in [
-            "ASSOCIATION ab = a -- {0..1} A; b (ORDERED) -- {0..*} B; END ab;",
-            "ASSOCIATION ab = OID AS INTERLIS.UUIDOID; a -- {0..1} A; b -- {0..*} B; END ab;",
+            "ASSOCIATION ab (ABSTRACT) = a -- {0..*} A; b -- {0..*} B; END ab; ASSOCIATION ab2 EXTENDS ab = y : TEXT*3; END ab2;",
+            "DOMAIN Oid = OID TEXT*20; ASSOCIATION ab = OID AS Oid; a -- {0..*} A; b -- {0..*} B; END ab;",
             "ASSOCIATION ab = a -- {0..1} A; b -- {0..*} B; x (TRANSIENT) : TEXT*3 := \"a\"; END ab;",
         ] {
             let e = import(&format!("{ab} {body}")).err().unwrap();
             assert!(e.to_string().contains("not supported yet"), "{body}: {e}");
         }
+    }
+
+    #[test]
+    fn ili2db_writes_the_order_the_identifier_and_the_enumerations_of_an_association_as_ili2gpkg() {
+        // W2, W4, W6 and V1 of the probe `prueba-a10l`.
+        let ab = "CLASS A = a : TEXT*10; END A; CLASS B = b : TEXT*10; END B;";
+        let (bytes, _) = import(&format!(
+            "{ab} ASSOCIATION ab = OID AS INTERLIS.STANDARDOID; ra (ORDERED) -- {{0..*}} A; rb (ORDERED) -- {{0..*}} B; f : (p, q); g : BOOLEAN; END ab;"
+        ))
+        .unwrap();
+        let table = statement(&bytes, "t_ab");
+        let at = |x: &str| table.find(x).unwrap_or_else(|| panic!("{x} in {table}"));
+        assert!(at("T_Ili_Tid TEXT(200) NULL") < at(",ra INTEGER") && at("ra_T_Seq INTEGER NOT NULL") < at(",rb INTEGER"));
+        assert!(at("rb_T_Seq INTEGER NOT NULL") < at(",f TEXT(255) NULL") && at(",f TEXT(255) NULL") < at(",g BOOLEAN NULL"));
+        assert!(rows(&bytes, "T_ILI2DB_CLASSNAME").contains(&vec![Value::Text("M.T.ab.f".into()), Value::Text("t_ab_f".into())]));
+        let (bytes, _) = import(&format!("{ab} ASSOCIATION ab = a -- {{0..1}} A; b (ORDERED) -- {{0..*}} B; END ab;")).unwrap();
+        assert!(
+            statement(&bytes, "t_b").contains(
+                "\n  ,a INTEGER NULL CONSTRAINT t_b_a_fkey REFERENCES t_a DEFERRABLE INITIALLY DEFERRED\n  ,a_T_Seq INTEGER NULL\n"
+            )
+        );
+    }
+
+    #[test]
+    fn ili2db_writes_the_associations_that_extend_one_in_its_table_as_ili2gpkg() {
+        // X4 and X5 of the probe `prueba-a10l`.
+        let ab = "CLASS A = a : TEXT*10; END A; CLASS B = b : TEXT*10; END B;";
+        let (bytes, _) = import(&format!(
+            "{ab} ASSOCIATION ab = ra -- {{0..1}} A; rb -- {{0..*}} B; END ab; ASSOCIATION q EXTENDS ab = y : TEXT*3; END q; \
+             ASSOCIATION s EXTENDS ab = z : TEXT*3; END s;"
+        ))
+        .unwrap();
+        let table = statement(&bytes, "t_ab");
+        let at = |x: &str| table.find(x).unwrap_or_else(|| panic!("{x} in {table}"));
+        assert!(at("T_Type TEXT(60) NOT NULL") < at(",ra INTEGER") && at(",y TEXT(3) NULL") < at(",z TEXT(3) NULL"));
+        assert!(table.contains("UNIQUE (rb)"), "{table}");
+        let text = |s: &str| Value::Text(s.into());
+        assert!(rows(&bytes, "T_ILI2DB_CLASSNAME").contains(&vec![text("M.T.q"), text("t_q")]));
+        assert!(rows(&bytes, "T_ILI2DB_INHERITANCE").contains(&vec![text("M.T.q"), text("M.T.ab")]));
+        assert!(rows(&bytes, "T_ILI2DB_COLUMN_PROP").contains(&vec![
+            text("t_ab"),
+            Value::Null,
+            text("T_Type"),
+            text("ch.ehi.ili2db.types"),
+            text("[\"t_ab\",\"t_q\",\"t_s\"]")
+        ]));
     }
 
     #[test]

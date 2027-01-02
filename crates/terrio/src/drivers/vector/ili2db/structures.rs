@@ -247,6 +247,7 @@ pub(super) fn keys(
                     role,
                     target: named[j].clone(),
                     not_null: false,
+                    ordered: false,
                     last: true,
                     // The table of the base is written before the one of a structure of the topic that extends it.
                     first: !sub.ancestor
@@ -284,6 +285,7 @@ fn column(owner: &str, attribute: &Attribute, holder: usize, table: &str, model:
         role: format!("{table_cut}_{attr}"),
         target: table.to_owned(),
         not_null: false,
+        ordered: false,
         last: true,
         first,
     })
