@@ -4616,7 +4616,12 @@ base class keeps its columns in the table of the class above it, which gets a `T
 a role points to has a table too. An association with two roles, no attributes and one role that admits a single object
 is a column of the table of the class on the other side that refers to the class of the role; any other association
 has a table with one `NOT NULL` column per role and its attributes, and a `UNIQUE` column when it has attributes and
-one role admits several objects. A structure has a table with a `T_Seq` column (named without a topic prefix when
+one role admits several objects. An `ORDERED` role of an association with a table adds a `<role>_T_Seq` column after its own; in
+an embedded one, only the role of the class that holds the column does, and the name comes from that column, which is the one of the
+other role (`<other role>_T_Seq`). `OID AS INTERLIS.UUIDOID` or `INTERLIS.STANDARDOID` adds a
+`T_Ili_Tid` column to the table of the association, and is ignored when the association is embedded. An association that `EXTENDS` one
+with a table is written in that table, with a `T_Type` column, and one that adds attributes to an embedded association gives that one a
+table. A structure has a table with a `T_Seq` column (named without a topic prefix when
 declared outside a topic), and an attribute that has it as its type, alone or in a
 `BAG` or a `LIST`, is no column of the class: the table of the structure gets a `NULL` column, named after the table of
 the class and the attribute, that refers to the class. A geometry attribute (`COORD`, `POLYLINE`, `SURFACE`, `AREA`, also through a
@@ -4625,9 +4630,14 @@ domain) needs `--epsg`, one of the codes of the file (2056, 3116, 4326, 4686, 93
 its metadata in `gpkg_geometry_columns` and `T_ILI2DB_COLUMN_PROP`. A GeoPackage table has one geometry column: the first one a class declares stays in
 its table, and each other one has a table named after the class and the attribute, with its own `T_Id` that refers to the class. Anything else is an error, among it objects in the file, domains that are neither enumerations nor geometries, an `EXTENDED`
 attribute or class, a base class of another topic or model that extends another, or an abstract one whose chain has an association, a concrete class, an `OID AS` or a topic that extends another, a base class of an imported model that has a structure, a list or an association, a structure or an abstract class that extends one of another topic or model, a class that extends one of another topic or model and has a structure or a list, an abstract class that extends a concrete one, an abstract
-class that no concrete class extends, inheritance cycles, an `ORDERED` role, an association with `OID AS` or
-`EXTENDED`, an association of more than two roles with attributes, an attribute of an association that is mandatory,
-transient, a boolean or an enumeration, a class outside a topic, an enumeration, inheritance or a repeated or SQL-keyword table name in structures outside a topic, a structure of another topic than the class that uses it, `ANYSTRUCTURE`,
+class that no concrete class extends, inheritance cycles, an `ORDERED` role that points to several tables or to a class of another
+model, that admits a single object in the table of an association or in the class that holds the column, or that is embedded in a class
+without a table of its own, an association that is `EXTENDED` or has an `OID AS` of another domain or in a topic that has one too, an
+association that extends an abstract one, one with `OID AS`, an `ORDERED` role, more than two roles or a role to a class of another
+model, or that is itself abstract, has `OID AS` or is declared before the one it extends, a mandatory attribute, a repeated column name
+or a role with another cardinality in an association that extends another, a structure, a boolean or an enumeration in an association
+that extends another or is extended, an `ORDERED` role, `OID AS`, a boolean or an enumeration in an association that is abstract or has
+more than two roles, an `ORDERED` role and `OID AS` in an embedded association, an attribute of an association that is transient or has a mandatory domain, a class outside a topic, an enumeration, inheritance or a repeated or SQL-keyword table name in structures outside a topic, a structure of another topic than the class that uses it, `ANYSTRUCTURE`,
 a structure that holds itself, `OID AS`, an association, a structure of a topic or a non-enumeration domain used from an imported model, a structure of another model that uses a structure of a third, a structure of a main model used by another main model, `VIEW`, `GRAPHIC`, `SIGN` and `REFSYSTEM` definitions, and names that ili2gpkg would
 change in a way terrio does not write (two enumerations whose tables have the same name, which ili2gpkg
 numbers in no fixed order; a third class that repeats a name that is cut in half, which ili2gpkg does not

@@ -27,8 +27,8 @@ pub(super) struct ClassTable {
     pub columns: Vec<Column>,
     /// With a `T_Type` column: the tables of the classes that share this one, itself included.
     pub types: Option<Vec<String>>,
-    /// With a `T_Ili_Tid TEXT(36)` column from `OID AS INTERLIS.UUIDOID` in the topic.
-    pub oid: bool,
+    /// With a `T_Ili_Tid` column that has the domain of the `OID AS` of the topic or association: its name.
+    pub oid: Option<&'static str>,
     /// `tableKind`: `CLASS`, `ASSOCIATION` or `STRUCTURE`.
     pub kind: &'static str,
     /// The columns that refer to another table: the roles of an association, the associations embedded in a class, or the
@@ -288,8 +288,8 @@ pub(super) fn database(
             let list = types.iter().map(|t| format!("\"{t}\"")).collect::<Vec<_>>().join(",");
             column_props.push(vec![text(table), Value::Null, text("T_Type"), text("ch.ehi.ili2db.types"), text(format!("[{list}]"))]);
         }
-        if class.oid {
-            column_props.push(vec![text(table), Value::Null, text("T_Ili_Tid"), text("ch.ehi.ili2db.oidDomain"), text("INTERLIS.UUIDOID")]);
+        if let Some(domain) = class.oid {
+            column_props.push(vec![text(table), Value::Null, text("T_Ili_Tid"), text("ch.ehi.ili2db.oidDomain"), text(domain)]);
         }
         if let Some(side) = &class.side {
             class_names.push(vec![text(side.ili.as_str()), text(table)]);

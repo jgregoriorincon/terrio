@@ -137,8 +137,13 @@ pub(crate) struct Attribute {
 pub(crate) struct Association {
     /// The name given, or the names of the roles one after another (manual 2.7.1).
     pub name: String,
-    /// `(OID)` or `OID AS`: the association has identifiers of its own, so it is not embedded.
+    /// `(OID)` or `OID AS`: the association has identifiers of its own, so the plain import does not embed it (manual 3.3.9). The
+    /// layout of `ili2gpkg` embeds it all the same and ignores the identifier.
     pub has_oid: bool,
+    /// `(ABSTRACT)`.
+    pub is_abstract: bool,
+    /// The domain of `OID AS`, as written.
+    pub oid_domain: Option<String>,
     /// `(EXTENDED)`: the association of the same name in the topic that is extended.
     pub extended: bool,
     /// `EXTENDS`: the association it extends, which gives the roles and attributes it does not write again.
@@ -1244,6 +1249,7 @@ impl Parser {
         let flags = self.properties(&["ABSTRACT", "EXTENDED", "FINAL", "OID"])?;
         association.has_oid = flags.iter().any(|f| f == "OID");
         association.extended = flags.iter().any(|f| f == "EXTENDED");
+        association.is_abstract = flags.iter().any(|f| f == "ABSTRACT");
         if self.eat_kw("EXTENDS") {
             association.extends = Some(self.qname()?);
         }
@@ -1277,7 +1283,12 @@ impl Parser {
                         return Ok(association);
                     }
                     "OID" => {
-                        association.has_oid |= matches!(self.peek_at(1), Some(Tok::Id(k)) if k == "AS");
+                        let with_domain = matches!(self.peek_at(1), Some(Tok::Id(k)) if k == "AS");
+                        association.has_oid |= with_domain;
+                        if with_domain {
+                            self.i += 2;
+                            association.oid_domain = Some(self.qname()?);
+                        }
                         self.skip_statement()?;
                     }
                     "NO" => {
