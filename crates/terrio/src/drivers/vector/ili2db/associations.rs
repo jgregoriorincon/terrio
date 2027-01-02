@@ -195,9 +195,6 @@ pub(super) fn layout(model: &Model, at: usize, plan: &Plan, roots: &[Vec<Option<
                 "an association with EXTENDED or with an OID AS other than INTERLIS.UUIDOID or INTERLIS.STANDARDOID ({name})"
             )));
         }
-        if association.has_oid && topic.uuid_oid {
-            return Err(unsupported(format_args!("an association with OID AS in a topic that has one too ({name})")));
-        }
         if let Some(base) = &association.extends {
             // `ili2gpkg` writes the same thing as for the association it extends, which was only seen when that one is embedded.
             let base = local_name(&model.name, &topic.name, base);
@@ -371,7 +368,8 @@ pub(super) fn sequence_column(column: &str, of: &str, seen: &mut HashSet<String>
 }
 
 /// Refuses the combinations of what an association with a table may have that were not compared with `ili2gpkg` 5.3.1: each was
-/// seen alone, and `ORDERED`, `OID AS`, booleans and enumerations together in one of two roles that nothing extends.
+/// seen alone, and `ORDERED`, `OID AS`, booleans and enumerations together in one of two roles that nothing extends. Three roles
+/// were seen with `ORDERED` roles (W8) and with a topic that has `OID AS` too (V3, V8, W4, W7).
 /// Booleans and enumerations are refused where the type of the attribute is known.
 fn check_combination(association: &Association, typed: bool) -> Result<()> {
     let refuse = |what: &str| Err(unsupported(format_args!("{what} ({})", association.name)));
@@ -380,8 +378,8 @@ fn check_combination(association: &Association, typed: bool) -> Result<()> {
     if typed && (ordered || several) {
         return refuse("an association with an ORDERED role or more than two roles that another extends");
     }
-    if several && (ordered || association.has_oid) {
-        return refuse("an association of more than two roles with an ORDERED one or with OID AS");
+    if several && association.has_oid {
+        return refuse("an association of more than two roles with OID AS");
     }
     if association.is_abstract && (ordered || association.has_oid || (several && !association.attributes.is_empty())) {
         return refuse("an abstract association with an ORDERED role, OID AS or more than two roles and attributes");

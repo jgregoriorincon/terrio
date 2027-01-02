@@ -2491,6 +2491,7 @@ mod tests {
             format!("ab = {ordered} {rb} END ab;"),
             format!("ab = {oid} {ra} {rb} END ab;"),
             format!("ab = {ra} {rb} {rc} x : TEXT*3; END ab;"),
+            format!("ab = {ordered} {rb} {rc} x : TEXT*3; END ab;"),
             format!("ab = {ra} {rb} f : (u, v); g : BOOLEAN; END ab;"),
             format!("ab = {ra} {rb} END ab; {q}"),
         ] {
@@ -2499,7 +2500,6 @@ mod tests {
         for (body, what) in [
             (format!("ab = {ordered} {rb} END ab; {q}"), "that another extends"),
             (format!("ab = {ra} {rb} {rc} END ab; {q}"), "that another extends"),
-            (format!("ab = {ordered} {rb} {rc} END ab;"), "more than two roles"),
             (format!("ab = {oid} {ra} {rb} {rc} END ab;"), "more than two roles"),
             (format!("ab = {ra} {rb} {rc} f : BOOLEAN; END ab;"), "more than two roles"),
             (format!("ab = {ra} {rb} {rc} f : (u, v); END ab;"), "more than two roles"),
@@ -2531,9 +2531,29 @@ mod tests {
             let e = import(&format!("{classes} ASSOCIATION {body}")).err().unwrap_or_else(|| panic!("{body}")).to_string();
             assert!(e.contains("not supported yet") && e.contains(what), "{body}: {e}");
         }
-        let topic = format!("TOPIC T = OID AS INTERLIS.UUIDOID; {classes} ASSOCIATION ab = {oid} {ra} {rb} END ab; END T;");
-        let e = import_model("", &topic).err().unwrap().to_string();
-        assert!(e.contains("not supported yet") && e.contains("in a topic that has one too"), "{e}");
+    }
+
+    #[test]
+    fn ili2db_writes_the_identifier_of_an_association_in_a_topic_that_has_one_and_three_ordered_roles_as_ili2gpkg() {
+        // V3, V8, W4, W7 and W8 of the probe `prueba-a10l`: the topic has `OID AS INTERLIS.UUIDOID` too.
+        let classes = "CLASS A = a : TEXT*10; END A; CLASS B = b : TEXT*10; END B; CLASS C = c : TEXT*10; END C;";
+        let topic = |body: &str| format!("TOPIC T = OID AS INTERLIS.UUIDOID; {classes} ASSOCIATION {body} END T;");
+        let bytes = import_model("", &topic("ab = OID AS INTERLIS.STANDARDOID; ra -- {0..*} A; rb -- {0..*} B; END ab;")).unwrap();
+        assert!(statement(&bytes, "t_ab").contains("T_Ili_Tid TEXT(200) NULL"));
+        let bytes = import_model("", &topic("ab = OID AS INTERLIS.UUIDOID; ra -- {0..1} A; rb -- {0..*} B; END ab;")).unwrap();
+        assert!(statement(&bytes, "t_b").contains(",ra INTEGER NULL CONSTRAINT t_b_ra_fkey"));
+        assert!(
+            !rows(&bytes, "T_ILI2DB_COLUMN_PROP")
+                .iter()
+                .any(|r| r[2] == Value::Text("T_Ili_Tid".into()) && r[0] == Value::Text("t_ab".into()))
+        );
+        let bytes =
+            import_model("", &topic("ab = ra (ORDERED) -- {0..*} A; rb -- {0..*} B; rc (ORDERED) -- {0..*} C; x : TEXT*5; END ab;"))
+                .unwrap();
+        let table = statement(&bytes, "t_ab");
+        let at = |x: &str| table.find(x).unwrap_or_else(|| panic!("{x} in {table}"));
+        assert!(at("ra_T_Seq INTEGER NOT NULL") < at(",rb INTEGER") && at(",rc INTEGER") < at("rc_T_Seq INTEGER NOT NULL"));
+        assert!(at("rc_T_Seq INTEGER NOT NULL") < at(",x TEXT(5) NULL"));
     }
 
     #[test]
