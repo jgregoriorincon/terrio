@@ -11,7 +11,7 @@ use std::collections::{HashMap, HashSet};
 
 use super::foreign::Foreign;
 use super::inheritance::Plan;
-use super::system::{ClassTable, Column, EnumTable, ForeignKey};
+use super::system::{ClassTable, Column, ColumnKind, EnumTable, ForeignKey};
 use super::{Result, TakenNames, check_table, column_name, column_type, ili, names, unsupported};
 use crate::Error;
 use crate::drivers::vector::ili::{Association, Catalog, Model, Role, Scope, Topic, Type};
@@ -138,7 +138,7 @@ fn many(role: &Role) -> bool {
 
 /// For an association that is embedded: the position of the role whose class holds the column, and of the role that names it
 /// and gives the class it refers to. With two roles and no attributes, the class of the role that admits several holds it; if
-/// neither does, the class of the second.
+/// neither does, the class of the second. `OID AS` does not change it: `ili2gpkg` ignores the identifier of an embedded association.
 fn embedding(association: &Association) -> Option<(usize, usize)> {
     let [first, second] = association.roles.as_slice() else { return None };
     match (many(first), many(second)) {
@@ -192,7 +192,7 @@ pub(super) fn layout(model: &Model, at: usize, plan: &Plan, roots: &[Vec<Option<
         let name = &association.name;
         if association.extended || (association.has_oid && oid_of(association).is_none()) {
             return Err(unsupported(format_args!(
-                "an association with EXTENDED or with an OID AS other than UUIDOID or STANDARDOID ({name})"
+                "an association with EXTENDED or with an OID AS other than INTERLIS.UUIDOID or INTERLIS.STANDARDOID ({name})"
             )));
         }
         if let Some(base) = &association.extends {
@@ -204,7 +204,9 @@ pub(super) fn layout(model: &Model, at: usize, plan: &Plan, roots: &[Vec<Option<
                 .find(|a| a.name == base)
                 .is_some_and(|b| !b.has_oid && !b.extended && b.extends.is_none() && embedded_in(model, at, b, outside).is_some());
             let base = format!("{}.{}.{base}", model.name, topic.name);
-            if association.roles.is_empty() && association.attributes.is_empty() && embedded {
+            // An extension that is abstract or has an identifier of its own was not seen: it is refused below.
+            let plain = !association.has_oid && !association.is_abstract;
+            if association.roles.is_empty() && association.attributes.is_empty() && embedded && plain {
                 places.push(Place::Extension { base });
                 continue;
             }
@@ -223,6 +225,7 @@ pub(super) fn layout(model: &Model, at: usize, plan: &Plan, roots: &[Vec<Option<
             if topic.associations[root].is_abstract || topic.associations[root].has_oid {
                 return Err(unsupported(format_args!("an association that extends an abstract one or one with OID AS ({name})")));
             }
+            check_extension(model, topic, j)?;
             // A role may only narrow one of the base, to classes that are written in the same table.
             for role in &association.roles {
                 let k = topic.associations[root].roles.iter().position(|r| r.name == role.name);
@@ -336,6 +339,16 @@ fn role_tables(
     Ok(tables)
 }
 
+/// The name of the `T_Seq` column that follows the column of an `ORDERED` role. What `ili2gpkg` does when the table has that name
+/// already, or when it is too long, was not seen.
+pub(super) fn sequence_column(column: &str, of: &str, seen: &mut HashSet<String>) -> Result<String> {
+    let name = format!("{column}_T_Seq");
+    if name.len() > names::MAX_NAME || !seen.insert(name.to_ascii_lowercase()) {
+        return Err(unsupported(format_args!("the column name '{name}' of an ORDERED role ({of}), which is taken or too long")));
+    }
+    Ok(name)
+}
+
 /// An association that has a table of its own.
 fn own(
     model: &Model,
@@ -351,6 +364,12 @@ fn own(
     }
     let mut targets = Vec::new();
     for role in &association.roles {
+        if role.ordered && other(model, at, association, role, outside).is_some() {
+            return Err(unsupported(format_args!(
+                "a role that is ORDERED and whose class is in another model ({}.{})",
+                association.name, role.name
+            )));
+        }
         let tables = role_tables(model, at, plan, association, role, roots, outside)?;
         // `ili2gpkg` writes one `T_Seq` column for a role, which was only seen with one table.
         if role.ordered && tables.len() > 1 {
@@ -424,7 +443,7 @@ pub(super) fn table(
             if *unique == Some(n) {
                 unique_columns.push((column.clone(), position));
             }
-            let seq = role.ordered.then(|| format!("{column}_T_Seq"));
+            let seq = if role.ordered { Some(sequence_column(&column, &association.name, &mut seen)?) } else { None };
             foreign_keys.push(ForeignKey {
                 ili: format!("{model}.{topic}.{}.{}", association.name, role.name),
                 column,
@@ -434,7 +453,6 @@ pub(super) fn table(
             });
             position += 1;
             if let Some(seq) = seq {
-                seen.insert(seq.to_ascii_lowercase());
                 declarations.push_str(&format!("\n  ,{seq} INTEGER NOT NULL"));
                 position += 1;
             }
@@ -451,13 +469,27 @@ pub(super) fn table(
             }
             // A structure is a column of its own table, which refers to this one.
             if catalog.structure_of(at, &attribute.ty).is_some() && !super::structures::is_geometry(catalog, at, attribute) {
+                // `structures::keys` writes it only for an association with a table of its own.
+                if subtype.is_some() {
+                    return Err(unsupported(format_args!("a structure in an association that extends another ({path})")));
+                }
                 continue;
+            }
+            // The rows of the base share the table and have no value for it; what `ili2gpkg` writes was not seen.
+            if subtype.is_some() && attribute.mandatory {
+                return Err(unsupported(format_args!("a MANDATORY attribute in an association that extends another ({path})")));
             }
             let column = column_name(&attribute.name, &writer.name, &mut seen, typed)?;
             let mut mandatory = false;
             let (sql_type, kind) = column_type(catalog, at, attribute, &path, interlis_unqualified, &mut mandatory)?;
             if mandatory {
                 return Err(unsupported(format_args!("a domain that is MANDATORY in an association ({path})")));
+            }
+            // The associations that get an `enumDomain` row in a table that several share were not seen.
+            if typed && matches!(kind, ColumnKind::Boolean(_) | ColumnKind::Enumeration { domain: Some(_), tree: false }) {
+                return Err(unsupported(format_args!(
+                    "a boolean or the domain of an enumeration in an association that extends another or is extended ({path})"
+                )));
             }
             if let Type::Enumeration(e) = &attribute.ty {
                 let topic = at.topic.expect("an association of a topic");
@@ -511,6 +543,40 @@ pub(super) fn table(
         base: None,
     };
     Ok((table, enums))
+}
+
+/// The errors of the model in what the association at `j`, which extends another, declares: a role or an attribute that repeats,
+/// a reversed cardinality, and an attribute named like a role or an attribute of an association above it.
+fn check_extension(model: &Model, topic: &Topic, j: usize) -> Result<()> {
+    let association = &topic.associations[j];
+    let invalid = |m: String| Error::InvalidData(format!("INTERLIS model: association {}: {m}", association.name));
+    for (n, role) in association.roles.iter().enumerate() {
+        if association.roles[..n].iter().any(|r| r.name == role.name) {
+            return Err(invalid(format!("there can not be a role {} twice", role.name)));
+        }
+        if let Some(max) = role.max
+            && max < role.min
+        {
+            return Err(invalid(format!("the role {} has cardinality {}..{max}", role.name, role.min)));
+        }
+    }
+    let chain: Vec<&Association> = std::iter::successors(Some(j), |&k| base_of(model, topic, k))
+        .take(topic.associations.len())
+        .map(|k| &topic.associations[k])
+        .collect();
+    for (n, attribute) in association.attributes.iter().enumerate() {
+        if association.attributes[..n].iter().any(|a| a.name == attribute.name) {
+            return Err(invalid(format!("defines the attribute {} twice", attribute.name)));
+        }
+        if chain.iter().any(|a| a.roles.iter().any(|r| r.name == attribute.name)) {
+            return Err(invalid(format!("the attribute {} is already a role", attribute.name)));
+        }
+        // One that is `EXTENDED` is refused where the table is written.
+        if !attribute.extended && chain[1..].iter().any(|a| a.attributes.iter().any(|b| b.name == attribute.name)) {
+            return Err(invalid(format!("the attribute {} is already one of an association it extends", attribute.name)));
+        }
+    }
+    Ok(())
 }
 
 /// The errors of the model that `ili2c` finds in the roles and attributes of an association: a name that repeats in the

@@ -915,8 +915,7 @@ fn class_table(
                     let position = width - 1;
                     // An ordered role keeps the order of the objects in a column that follows the reference.
                     if embedded.ordered {
-                        let seq = format!("{column}_T_Seq");
-                        seen.insert(seq.to_ascii_lowercase());
+                        let seq = associations::sequence_column(&column, &classes[root].name, &mut seen)?;
                         declarations.push_str(&format!("\n  ,{seq} INTEGER NULL"));
                         width += 1;
                     }
@@ -1924,6 +1923,9 @@ mod tests {
         // The class of the other model would hold the column: the association has a table of its own.
         let bytes = main("ASSOCIATION R = x (EXTERNAL) -- {0..*} Lib.LT.Base; y -- {0..1} C; END R;").unwrap();
         assert!(sql_in(bytes, "t_r").unwrap().contains(",x INTEGER NOT NULL CONSTRAINT t_r_x_fkey REFERENCES lt_base"));
+        // An `ORDERED` role to a class of another model was not seen.
+        let e = main("ASSOCIATION R = x (ORDERED, EXTERNAL) -- {0..*} Lib.LT.Base; y -- {0..1} C; END R;").unwrap_err().to_string();
+        assert!(e.contains("not supported yet") && e.contains("ORDERED"), "{e}");
         // An empty extension of an association forced to its own table by a foreign holder is refused.
         let e = main(
             "ASSOCIATION R = x (EXTERNAL) -- {0..*} Lib.LT.Base; y -- {0..1} C; END R; \
@@ -2407,6 +2409,56 @@ mod tests {
             text("ch.ehi.ili2db.types"),
             text("[\"t_ab\",\"t_q\",\"t_s\"]")
         ]));
+    }
+
+    #[test]
+    fn ili2db_ignores_the_identifier_of_an_embedded_association() {
+        let ab = "CLASS A = a : TEXT*10; END A; CLASS B = b : TEXT*10; END B;";
+        let (bytes, _) =
+            import(&format!("{ab} ASSOCIATION ab = OID AS INTERLIS.UUIDOID; ra -- {{1}} A; rb -- {{0..*}} B; END ab;")).unwrap();
+        assert!(statement(&bytes, "t_b").contains(",ra INTEGER NOT NULL CONSTRAINT t_b_ra_fkey REFERENCES t_a "));
+        let embedded = ["M.T.ab", "ch.ehi.ili2db.inheritance", "embedded"];
+        assert!(rows(&bytes, "T_ILI2DB_TRAFO").contains(&texts(&embedded)));
+        assert!(!rows(&bytes, "T_ILI2DB_COLUMN_PROP").iter().any(|r| r[2] == Value::Text("T_Ili_Tid".into())));
+    }
+
+    #[test]
+    fn ili2db_refuses_what_was_not_seen_in_an_association_that_extends_another_or_is_ordered() {
+        let ab = "CLASS A = a : TEXT*10; END A; CLASS B = b : TEXT*10; END B;";
+        let embedded = "ASSOCIATION ab = ra -- {0..1} A; rb -- {0..*} B; END ab;";
+        let table = "ASSOCIATION ab = ra -- {0..*} A; rb -- {0..*} B; END ab;";
+        for (body, what) in [
+            (format!("{embedded} ASSOCIATION q (ABSTRACT) EXTENDS ab = END q;"), "an abstract or OID one"),
+            (format!("{embedded} ASSOCIATION q EXTENDS ab = OID AS INTERLIS.UUIDOID; END q;"), "an abstract or OID one"),
+            (format!("STRUCTURE S = s : TEXT*3; END S; {table} ASSOCIATION q EXTENDS ab = x : S; END q;"), "a structure in an association"),
+            (format!("{table} ASSOCIATION q EXTENDS ab = y : MANDATORY TEXT*3; END q;"), "a MANDATORY attribute"),
+            (format!("{table} ASSOCIATION q EXTENDS ab = f : BOOLEAN; END q;"), "a boolean or the domain"),
+            (format!("DOMAIN E = (u, v); {table} ASSOCIATION q EXTENDS ab = f : E; END q;"), "a boolean or the domain"),
+            (
+                "ASSOCIATION ab = ra -- {0..*} A; rb -- {0..*} B; f : BOOLEAN; END ab; ASSOCIATION q EXTENDS ab = END q;".to_string(),
+                "a boolean or the domain",
+            ),
+            ("ASSOCIATION ab = ra_T_Seq -- {0..*} A; ra (ORDERED) -- {0..*} B; END ab;".to_string(), "ORDERED role"),
+            (
+                "CLASS C = ra_T_Seq : TEXT*3; END C; ASSOCIATION ac = ra -- {0..1} A; rc (ORDERED) -- {0..*} C; END ac;".to_string(),
+                "ORDERED role",
+            ),
+        ] {
+            let e = import(&format!("{ab} {body}")).err().unwrap_or_else(|| panic!("{body}")).to_string();
+            assert!(e.contains("not supported yet") && e.contains(what), "{body}: {e}");
+        }
+        for (body, what) in [
+            ("ra (EXTENDED) -- {2..1} A;", "cardinality"),
+            ("ra (EXTENDED) -- {0..*} A; ra (EXTENDED) -- {0..*} A;", "twice"),
+            ("y : TEXT*3; y : TEXT*3;", "twice"),
+            ("ra : TEXT*3;", "already a role"),
+        ] {
+            let e = import(&format!("{ab} {table} ASSOCIATION q EXTENDS ab = {body} END q;")).err().unwrap().to_string();
+            assert!(e.contains("INTERLIS model") && e.contains(what) && !e.contains("not supported yet"), "{body}: {e}");
+        }
+        let repeated = "ASSOCIATION ab = ra -- {0..*} A; rb -- {0..*} B; y : TEXT*3; END ab; ASSOCIATION q EXTENDS ab = y : TEXT*3; END q;";
+        let e = import(&format!("{ab} {repeated}")).err().unwrap().to_string();
+        assert!(e.contains("already one of an association it extends"), "{e}");
     }
 
     #[test]
