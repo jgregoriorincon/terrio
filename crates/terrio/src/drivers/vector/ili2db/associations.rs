@@ -211,6 +211,10 @@ pub(super) fn layout(model: &Model, at: usize, plan: &Plan, roots: &[Vec<Option<
                 continue;
             }
             let root = root_of(model, topic, j);
+            // The model may declare them in any order, but where `ili2gpkg` puts the columns then was not seen.
+            if root > j || base_of(model, topic, j).is_some_and(|k| k > j) {
+                return Err(unsupported(format_args!("an association declared before the one it extends ({name})")));
+            }
             let root_place = places.get(root).filter(|_| root != j);
             let (Some(Place::Own { targets, .. }), false) = (root_place, association.has_oid || association.is_abstract) else {
                 return Err(unsupported(format_args!(

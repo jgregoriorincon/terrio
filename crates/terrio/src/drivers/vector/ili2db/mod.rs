@@ -2432,6 +2432,11 @@ mod tests {
             (format!("{embedded} ASSOCIATION q EXTENDS ab = OID AS INTERLIS.UUIDOID; END q;"), "an abstract or OID one"),
             (format!("STRUCTURE S = s : TEXT*3; END S; {table} ASSOCIATION q EXTENDS ab = x : S; END q;"), "a structure in an association"),
             (format!("{table} ASSOCIATION q EXTENDS ab = y : MANDATORY TEXT*3; END q;"), "a MANDATORY attribute"),
+            (format!("ASSOCIATION q EXTENDS ab = y : TEXT*3; END q; {table}"), "declared before the one it extends"),
+            (
+                format!("{table} ASSOCIATION s EXTENDS q = z : TEXT*3; END s; ASSOCIATION q EXTENDS ab = y : TEXT*3; END q;"),
+                "declared before the one it extends",
+            ),
             (format!("{table} ASSOCIATION q EXTENDS ab = f : BOOLEAN; END q;"), "a boolean or the domain"),
             (format!("DOMAIN E = (u, v); {table} ASSOCIATION q EXTENDS ab = f : E; END q;"), "a boolean or the domain"),
             (
