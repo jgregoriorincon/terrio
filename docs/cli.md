@@ -4630,10 +4630,13 @@ its metadata in `gpkg_geometry_columns` and `T_ILI2DB_COLUMN_PROP`. A GeoPackage
 its table, and each other one has a table named after the class and the attribute, with its own `T_Id` that refers to the class. Anything else is an error, among it objects in the file, domains that are neither enumerations nor geometries, an `EXTENDED`
 attribute or class, a base class of another topic or model that extends another, or an abstract one whose chain has an association, a concrete class, an `OID AS` or a topic that extends another, a base class of an imported model that has a structure, a list or an association, a structure or an abstract class that extends one of another topic or model, a class that extends one of another topic or model and has a structure or a list, an abstract class that extends a concrete one, an abstract
 class that no concrete class extends, inheritance cycles, an `ORDERED` role that points to several tables or to a class of another
-model, an association that is `EXTENDED` or has an `OID AS` of another domain, an association that extends an abstract one, one with
-`OID AS` or one with a role to a class of another model, or that is itself abstract, has `OID AS` or is declared before the one it extends, a mandatory attribute, a structure
-or a role with another cardinality in an association that extends another, a boolean or the domain of an enumeration in an association that extends another or is
-extended, an attribute of an association that is transient or has a mandatory domain, a class outside a topic, an enumeration, inheritance or a repeated or SQL-keyword table name in structures outside a topic, a structure of another topic than the class that uses it, `ANYSTRUCTURE`,
+model, that admits a single object in the table of an association or in the class that holds the column, or that is embedded in a class
+without a table of its own, an association that is `EXTENDED` or has an `OID AS` of another domain or in a topic that has one too, an
+association that extends an abstract one, one with `OID AS`, an `ORDERED` role, more than two roles or a role to a class of another
+model, or that is itself abstract, has `OID AS` or is declared before the one it extends, a mandatory attribute, a repeated column name
+or a role with another cardinality in an association that extends another, a structure, a boolean or an enumeration in an association
+that extends another or is extended, an `ORDERED` role, `OID AS`, a boolean or an enumeration in an association that is abstract or has
+more than two roles, an `ORDERED` role and `OID AS` in an embedded association, an attribute of an association that is transient or has a mandatory domain, a class outside a topic, an enumeration, inheritance or a repeated or SQL-keyword table name in structures outside a topic, a structure of another topic than the class that uses it, `ANYSTRUCTURE`,
 a structure that holds itself, `OID AS`, an association, a structure of a topic or a non-enumeration domain used from an imported model, a structure of another model that uses a structure of a third, a structure of a main model used by another main model, `VIEW`, `GRAPHIC`, `SIGN` and `REFSYSTEM` definitions, and names that ili2gpkg would
 change in a way terrio does not write (two enumerations whose tables have the same name, which ili2gpkg
 numbers in no fixed order; a third class that repeats a name that is cut in half, which ili2gpkg does not

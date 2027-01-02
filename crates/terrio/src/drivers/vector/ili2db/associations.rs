@@ -195,6 +195,9 @@ pub(super) fn layout(model: &Model, at: usize, plan: &Plan, roots: &[Vec<Option<
                 "an association with EXTENDED or with an OID AS other than INTERLIS.UUIDOID or INTERLIS.STANDARDOID ({name})"
             )));
         }
+        if association.has_oid && topic.uuid_oid {
+            return Err(unsupported(format_args!("an association with OID AS in a topic that has one too ({name})")));
+        }
         if let Some(base) = &association.extends {
             // `ili2gpkg` writes the same thing as for the association it extends, which was only seen when that one is embedded.
             let base = local_name(&model.name, &topic.name, base);
@@ -271,13 +274,17 @@ pub(super) fn layout(model: &Model, at: usize, plan: &Plan, roots: &[Vec<Option<
                 roots.get(ref_topic).and_then(|t| t[ref_class].clone())
             }
         };
-        if holder.ordered && other(model, at, association, holder, outside).is_some() {
-            return Err(unsupported(format_args!("a role that is ORDERED and whose class is in another model ({name})")));
-        }
         let target = target
             .ok_or_else(|| unsupported(format_args!("a role that points to a class of a topic that comes later ({})", naming.name)))?;
         // The tables that have the classes: that of the class, or those of the classes under an abstract one.
         let tables = plan.tables_holding(holder_class);
+        // Seen for a role that admits several objects of a class that has its own table, in an association with nothing else.
+        if holder.ordered && (!many(holder) || tables != [holder_class] || association.has_oid || association.is_abstract) {
+            return Err(unsupported(format_args!(
+                "an ORDERED role of an embedded association that is abstract, has OID AS, admits a single object or whose class has not one table of its own ({name}.{})",
+                holder.name
+            )));
+        }
         if tables.is_empty() {
             // A class that extends one of another topic or model has the table of its base, which that topic writes.
             let Some((base, _)) = &plan.foreign[holder_class] else {
@@ -362,6 +369,36 @@ pub(super) fn sequence_column(column: &str, of: &str, seen: &mut HashSet<String>
     Ok(name)
 }
 
+/// Refuses the combinations of what an association with a table may have that were not compared with `ili2gpkg` 5.3.1: each was
+/// seen alone, and `ORDERED`, `OID AS`, booleans and enumerations together in one of two roles that nothing extends.
+/// Booleans and enumerations are refused where the type of the attribute is known.
+fn check_combination(association: &Association, typed: bool) -> Result<()> {
+    let refuse = |what: &str| Err(unsupported(format_args!("{what} ({})", association.name)));
+    let ordered = association.roles.iter().any(|r| r.ordered);
+    let several = association.roles.len() > 2;
+    if typed && (ordered || several) {
+        return refuse("an association with an ORDERED role or more than two roles that another extends");
+    }
+    if several && (ordered || association.has_oid) {
+        return refuse("an association of more than two roles with an ORDERED one or with OID AS");
+    }
+    if association.is_abstract && (ordered || association.has_oid || (several && !association.attributes.is_empty())) {
+        return refuse("an abstract association with an ORDERED role, OID AS or more than two roles and attributes");
+    }
+    if association.roles.iter().any(|r| r.ordered && !many(r)) {
+        return refuse("an ORDERED role that admits a single object");
+    }
+    Ok(())
+}
+
+/// Refuses a role or an attribute with the name of a column that is added to the table, which would be changed.
+pub(super) fn check_added(name: &str, of: &str, added: &HashSet<String>) -> Result<()> {
+    if added.contains(&names::shorten(&name.to_ascii_lowercase(), names::MAX_NAME)?) {
+        return Err(unsupported(format_args!("the column name '{name}' ({of}), which is the one of a column that is added")));
+    }
+    Ok(())
+}
+
 /// An association that has a table of its own.
 fn own(
     model: &Model,
@@ -423,14 +460,19 @@ pub(super) fn table(
     let mut seen: HashSet<String> = ["t_id".into(), "t_basket".into()].into();
     // The associations that extend this one are written in its table, told apart by `T_Type`.
     let typed = !extensions.is_empty();
+    check_combination(association, typed)?;
+    // The names of the columns that are added, besides `T_Id` and `T_basket`, which `column_name` refuses.
+    let mut added: HashSet<String> = HashSet::new();
     if typed {
         seen.insert("t_type".into());
+        added.insert("t_type".into());
     }
     let type_column = if typed { "\n  ,T_Type TEXT(60) NOT NULL" } else { "" };
     let oid = oid_of(association).filter(|_| association.has_oid);
     let oid_column = match oid {
         Some((sql_type, _)) => {
             seen.insert("t_ili_tid".into());
+            added.insert("t_ili_tid".into());
             format!("\n  ,T_Ili_Tid {sql_type} NULL")
         }
         None => String::new(),
@@ -444,6 +486,7 @@ pub(super) fn table(
         for target in tables {
             let many = tables.len() > 1;
             let wanted = if many { format!("{}_{target}", role.name) } else { role.name.clone() };
+            check_added(&wanted, &association.name, &added)?;
             let column = column_name(&wanted, &association.name, &mut seen, false)?;
             let (constraint, role_index) = (
                 names::first_free(&format!("{key}_{}_fkey", names::key_table(&column)?), &mut used.keys),
@@ -466,6 +509,7 @@ pub(super) fn table(
             });
             position += 1;
             if let Some(seq) = seq {
+                added.insert(seq.to_ascii_lowercase());
                 declarations.push_str(&format!("\n  ,{seq} INTEGER NOT NULL"));
                 position += 1;
             }
@@ -483,8 +527,8 @@ pub(super) fn table(
             // A structure is a column of its own table, which refers to this one.
             if catalog.structure_of(at, &attribute.ty).is_some() && !super::structures::is_geometry(catalog, at, attribute) {
                 // `structures::keys` writes it only for an association with a table of its own.
-                if subtype.is_some() {
-                    return Err(unsupported(format_args!("a structure in an association that extends another ({path})")));
+                if typed {
+                    return Err(unsupported(format_args!("a structure in an association that extends another or is extended ({path})")));
                 }
                 continue;
             }
@@ -492,16 +536,23 @@ pub(super) fn table(
             if subtype.is_some() && attribute.mandatory {
                 return Err(unsupported(format_args!("a MANDATORY attribute in an association that extends another ({path})")));
             }
+            check_added(&attribute.name, &writer.name, &added)?;
+            // Two extensions may have an attribute of the same name: how `ili2gpkg` names the second column was not seen.
+            if subtype.is_some() && seen.contains(&attribute.name.to_ascii_lowercase()) {
+                return Err(unsupported(format_args!("a column name that repeats in an association that extends another ({path})")));
+            }
             let column = column_name(&attribute.name, &writer.name, &mut seen, typed)?;
             let mut mandatory = false;
             let (sql_type, kind) = column_type(catalog, at, attribute, &path, interlis_unqualified, &mut mandatory)?;
             if mandatory {
                 return Err(unsupported(format_args!("a domain that is MANDATORY in an association ({path})")));
             }
-            // The associations that get an `enumDomain` row in a table that several share were not seen.
-            if typed && matches!(kind, ColumnKind::Boolean(_) | ColumnKind::Enumeration { domain: Some(_), tree: false }) {
+            // Seen in an association of two roles that is not abstract and that no other shares a table with.
+            if (typed || association.roles.len() > 2 || association.is_abstract)
+                && matches!(kind, ColumnKind::Boolean(_) | ColumnKind::Enumeration { .. })
+            {
                 return Err(unsupported(format_args!(
-                    "a boolean or the domain of an enumeration in an association that extends another or is extended ({path})"
+                    "a boolean or an enumeration in an association that is abstract, has more than two roles, extends another or is extended ({path})"
                 )));
             }
             if let Type::Enumeration(e) = &attribute.ty {

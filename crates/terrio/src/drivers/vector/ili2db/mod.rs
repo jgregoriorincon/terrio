@@ -847,6 +847,8 @@ fn class_table(
     // A GeoPackage table has one geometry column: the first one, and a table for each of the others.
     let (mut sides, mut has_geometry) = (Vec::<ClassTable>::new(), false);
     let mut seen: HashSet<String> = ["t_id".into(), "t_basket".into()].into();
+    // The names of the `T_Seq` columns of the `ORDERED` roles.
+    let mut sequences: HashSet<String> = HashSet::new();
     // `OID AS INTERLIS.UUIDOID` in the topic of a class that the table holds: `T_Ili_Tid` after `T_Type`. When the topic of the
     // table has none and a class below it from another topic does, the table of a concrete class has the wide column that its
     // own objects need (`TEXT(200)`, no domain); that of an abstract one has the identifiers of the classes below it.
@@ -898,6 +900,7 @@ fn class_table(
         let (owner_at, attribute) = match item {
             Item::Attribute(i, a) => (i, a),
             Item::Key(embedded) => {
+                associations::check_added(&embedded.role, &classes[root].name, &sequences)?;
                 let column = column_name(&embedded.role, &classes[root].name, &mut seen, typed)?;
                 let constraint = names::first_free(&format!("{key}_{}_fkey", names::key_table(&column)?), &mut used.keys);
                 let key_index = names::first_free(&format!("{key}_{}_idx", names::key_table(&column)?), &mut used.indexes);
@@ -917,6 +920,7 @@ fn class_table(
                     // An ordered role keeps the order of the objects in a column that follows the reference.
                     if embedded.ordered {
                         let seq = associations::sequence_column(&column, &classes[root].name, &mut seen)?;
+                        sequences.insert(seq.to_ascii_lowercase());
                         declarations.push_str(&format!("\n  ,{seq} INTEGER NULL"));
                         width += 1;
                     }
@@ -1050,6 +1054,7 @@ fn class_table(
             });
             continue;
         }
+        associations::check_added(&attribute.name, of, &sequences)?;
         let column = column_name(&attribute.name, of, &mut seen, typed)?;
         let (sql_type, kind) = match geometry {
             Some(g) => {
@@ -2439,11 +2444,12 @@ mod tests {
                 format!("{table} ASSOCIATION s EXTENDS q = z : TEXT*3; END s; ASSOCIATION q EXTENDS ab = y : TEXT*3; END q;"),
                 "declared before the one it extends",
             ),
-            (format!("{table} ASSOCIATION q EXTENDS ab = f : BOOLEAN; END q;"), "a boolean or the domain"),
-            (format!("DOMAIN E = (u, v); {table} ASSOCIATION q EXTENDS ab = f : E; END q;"), "a boolean or the domain"),
+            (format!("{table} ASSOCIATION q EXTENDS ab = f : BOOLEAN; END q;"), "a boolean or an enumeration"),
+            (format!("{table} ASSOCIATION q EXTENDS ab = f : (u, v); END q;"), "a boolean or an enumeration"),
+            (format!("DOMAIN E = (u, v); {table} ASSOCIATION q EXTENDS ab = f : E; END q;"), "a boolean or an enumeration"),
             (
                 "ASSOCIATION ab = ra -- {0..*} A; rb -- {0..*} B; f : BOOLEAN; END ab; ASSOCIATION q EXTENDS ab = END q;".to_string(),
-                "a boolean or the domain",
+                "a boolean or an enumeration",
             ),
             ("ASSOCIATION ab = ra_T_Seq -- {0..*} A; ra (ORDERED) -- {0..*} B; END ab;".to_string(), "ORDERED role"),
             (
@@ -2472,6 +2478,62 @@ mod tests {
         let repeated = "ASSOCIATION ab = ra -- {0..*} A; rb -- {0..*} B; y : TEXT*3; END ab; ASSOCIATION q EXTENDS ab = y : TEXT*3; END q;";
         let e = import(&format!("{ab} {repeated}")).err().unwrap().to_string();
         assert!(e.contains("already one of an association it extends"), "{e}");
+    }
+
+    #[test]
+    fn ili2db_refuses_the_combinations_in_an_association_that_were_not_compared() {
+        let classes = "CLASS A = a : TEXT*10; END A; CLASS B = b : TEXT*10; END B; CLASS C = c : TEXT*10; END C;";
+        let (ra, rb, rc) = ("ra -- {0..*} A;", "rb -- {0..*} B;", "rc -- {0..*} C;");
+        let (ordered, oid) = ("ra (ORDERED) -- {0..*} A;", "OID AS INTERLIS.UUIDOID;");
+        let q = "ASSOCIATION q EXTENDS ab = y : TEXT*3; END q;";
+        // Each is accepted alone.
+        for body in [
+            format!("ab = {ordered} {rb} END ab;"),
+            format!("ab = {oid} {ra} {rb} END ab;"),
+            format!("ab = {ra} {rb} {rc} x : TEXT*3; END ab;"),
+            format!("ab = {ra} {rb} f : (u, v); g : BOOLEAN; END ab;"),
+            format!("ab = {ra} {rb} END ab; {q}"),
+        ] {
+            import(&format!("{classes} ASSOCIATION {body}")).unwrap_or_else(|e| panic!("{body}: {e}"));
+        }
+        for (body, what) in [
+            (format!("ab = {ordered} {rb} END ab; {q}"), "that another extends"),
+            (format!("ab = {ra} {rb} {rc} END ab; {q}"), "that another extends"),
+            (format!("ab = {ordered} {rb} {rc} END ab;"), "more than two roles"),
+            (format!("ab = {oid} {ra} {rb} {rc} END ab;"), "more than two roles"),
+            (format!("ab = {ra} {rb} {rc} f : BOOLEAN; END ab;"), "more than two roles"),
+            (format!("ab = {ra} {rb} {rc} f : (u, v); END ab;"), "more than two roles"),
+            (format!("ab (ABSTRACT) = {ordered} {rb} END ab;"), "an abstract association"),
+            (format!("ab (ABSTRACT) = {oid} {ra} {rb} END ab;"), "an abstract association"),
+            (format!("ab (ABSTRACT) = {ra} {rb} {rc} x : TEXT*3; END ab;"), "an abstract association"),
+            (format!("ab (ABSTRACT) = {ra} {rb} f : (u, v); END ab;"), "that is abstract"),
+            (format!("ab = ra (ORDERED) -- {{0..1}} A; {rb} x : TEXT*3; END ab;"), "admits a single object"),
+            // Embedded: 1:1, with an identifier, abstract, and in a class whose columns are in the table of another.
+            ("ab = ra -- {0..1} A; rb (ORDERED) -- {0..1} B; END ab;".into(), "an ORDERED role of an embedded"),
+            (format!("ab = {oid} ra -- {{0..1}} A; rb (ORDERED) -- {{0..*}} B; END ab;"), "an ORDERED role of an embedded"),
+            ("ab (ABSTRACT) = ra -- {0..1} A; rb (ORDERED) -- {0..*} B; END ab;".into(), "an ORDERED role of an embedded"),
+            (
+                "ab = ra -- {0..1} A; rb (ORDERED) -- {0..*} D; END ab; CLASS D EXTENDS B = d : TEXT*3; END D;".into(),
+                "an ORDERED role of an embedded",
+            ),
+            // The names of the columns that are added.
+            (format!("ab = {oid} {ra} {rb} T_Ili_Tid : TEXT*3; END ab;"), "a column that is added"),
+            (format!("ab = {oid} T_Ili_Tid -- {{0..*}} A; {rb} END ab;"), "a column that is added"),
+            (format!("ab = T_Type -- {{0..*}} A; {rb} END ab; {q}"), "a column that is added"),
+            (format!("ab = {ordered} {rb} ra_T_Seq : TEXT*3; END ab;"), "a column that is added"),
+            (
+                "ab = ra -- {0..1} A; rb (ORDERED) -- {0..*} B; END ab; CLASS D EXTENDS B = ra_T_Seq : TEXT*3; END D;".into(),
+                "a column that is added",
+            ),
+            (format!("ab = {ra} {rb} END ab; {q} ASSOCIATION s EXTENDS ab = y : TEXT*3; END s;"), "a column name that repeats"),
+            (format!("ab = {ra} {rb} x : S; END ab; {q} STRUCTURE S = s : TEXT*3; END S;"), "a structure in an association"),
+        ] {
+            let e = import(&format!("{classes} ASSOCIATION {body}")).err().unwrap_or_else(|| panic!("{body}")).to_string();
+            assert!(e.contains("not supported yet") && e.contains(what), "{body}: {e}");
+        }
+        let topic = format!("TOPIC T = OID AS INTERLIS.UUIDOID; {classes} ASSOCIATION ab = {oid} {ra} {rb} END ab; END T;");
+        let e = import_model("", &topic).err().unwrap().to_string();
+        assert!(e.contains("not supported yet") && e.contains("in a topic that has one too"), "{e}");
     }
 
     #[test]
